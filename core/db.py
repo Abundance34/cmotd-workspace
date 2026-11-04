@@ -8,6 +8,8 @@ import os
 import smtplib
 import sqlite3
 import threading
+import time
+from contextlib import contextmanager
 from email.message import EmailMessage
 from datetime import datetime, date, timedelta, timezone
 from pathlib import Path
@@ -3675,3 +3677,35 @@ def ensure_e2e_update_schema() -> None:
         run_query("UPDATE purchase_requests SET archived_at=COALESCE(archived_at, updated_at) WHERE status='Archived'")
     except Exception:
         pass
+
+
+@contextmanager
+def read_only_connection():
+    """Database-enforced read-only transaction with bounded query execution."""
+    conn = get_conn()
+    try:
+        if is_postgres():
+            conn.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            conn.execute("SET LOCAL statement_timeout = '5000ms'")
+        else:
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            deadline = time.monotonic() + 5
+            conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+            conn.execute("BEGIN")
+        yield conn
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def read_only_table_columns(conn, table: str) -> set[str]:
+    """Introspect an allowlisted table using the caller's read-only connection."""
+    allowed = {'users', 'purchase_requests', 'payments', 'purchase_orders', 'vendors',
+               'workflow_events', 'approval_history', 'receipt_records'}
+    if table not in allowed:
+        raise ValueError("Unsupported metadata table.")
+    if is_postgres():
+        return {str(r[0]) for r in conn.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=?", (table,)).fetchall()}
+    return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}

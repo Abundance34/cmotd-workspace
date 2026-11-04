@@ -1240,6 +1240,11 @@ def _selected_section_for(current: dict) -> str:
     if not nav:
         return ""
     _title, state_key, sections = nav
+    sections = list(sections)
+    if current.get("role") == "Admin":
+        from services.ai_assistant.access import can_open
+        if can_open(st.session_state):
+            sections.insert(1, "AI Assistant")
     query_section = _query_value("pf_section")
     query_role = _query_value("pf_role")
     if query_role == current.get("role") and query_section in sections:
@@ -1795,6 +1800,11 @@ def render_sidebar_navigation(current: dict):
         return
 
     nav_title, state_key, sections = nav
+    sections = list(sections)
+    if current.get("role") == "Admin":
+        from services.ai_assistant.access import can_open
+        if can_open(st.session_state):
+            sections.insert(1, "AI Assistant")
     logo_uri = company_logo_data_uri()
     company_logo = (
         f'<img src="{logo_uri}" alt="{escape(COMPANY_NAME)}" />'

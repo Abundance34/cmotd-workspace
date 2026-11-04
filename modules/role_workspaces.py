@@ -6967,12 +6967,13 @@ def _income_summary(month: int, year: int, dept: str = "All", project: str = "",
     if project: inc_sql += " AND project LIKE ?"; params.append(f"%{project}%")
     total_income = float(df_query(inc_sql, params).iloc[0,0])
     pr_params: list[Any] = [mk]
-    pr_sql = "SELECT COALESCE(SUM(estimated_amount),0) FROM purchase_requests WHERE substr(COALESCE(approved_at,updated_at,created_at),1,7)=?"
+    from core.financial_definitions import APPROVED_COMMITMENT_PREDICATE, COMMITMENT_REPORT_DATE, PAYMENT_REPORT_DATE, PAID_PAYMENT_PREDICATE
+    pr_sql = f"SELECT COALESCE(SUM(estimated_amount),0) FROM purchase_requests WHERE substr({COMMITMENT_REPORT_DATE},1,7)=?"
     if dept != "All": pr_sql += " AND department_project=?"; pr_params.append(dept)
     if project: pr_sql += " AND department_project LIKE ?"; pr_params.append(f"%{project}%")
-    approved_unpaid = float(df_query(pr_sql + " AND status IN ('Approved','Awaiting Payment','Approved for Payment')", pr_params).iloc[0,0])
+    approved_unpaid = float(df_query(pr_sql + " AND " + APPROVED_COMMITMENT_PREDICATE, pr_params).iloc[0,0])
     pending = float(df_query(pr_sql + " AND status IN ('Sent for Procurement Review','Submitted for Approval','Pending Approver/MD Approval','Pending Approval')", pr_params).iloc[0,0])
-    paid = float(df_query("SELECT COALESCE(SUM(amount),0) FROM payments WHERE status='Paid' AND substr(COALESCE(payment_date,created_at),1,7)=?", (mk,)).iloc[0,0])
+    paid = float(df_query(f"SELECT COALESCE(SUM(amount),0) FROM payments WHERE {PAID_PAYMENT_PREDICATE} AND substr({PAYMENT_REPORT_DATE},1,7)=?", (mk,)).iloc[0,0])
     return {"Total Income/Budget Allocation": total_income, "Approved Unpaid Commitments": approved_unpaid, "Pending Commitments": pending, "Paid Expenses": paid, "Remaining Balance": total_income - paid - approved_unpaid}
 
 
@@ -8095,6 +8096,10 @@ def admin_console():
             admin_phase2_alerts()
 
         admin_overview()
+
+    elif section == "AI Assistant":
+        from modules.ai_assistant import render_ai_assistant
+        render_ai_assistant()
 
     elif section == "Action & Exception Centre":
         admin_action_exception_centre()

@@ -1,0 +1,45 @@
+name: Personal AI Assistant tests
+on:
+  push:
+    branches: [feat/procureflow-ai-assistant-v1]
+  pull_request:
+    paths:
+      - 'services/ai_assistant/**'
+      - 'modules/ai_assistant.py'
+      - 'core/**'
+      - 'tests/test_ai_assistant*'
+      - 'requirements.txt'
+      - 'migrations/postgresql/012_personal_ai_assistant.sql'
+      - '.github/workflows/ai-assistant-tests.yml'
+permissions:
+  contents: read
+jobs:
+  assistant:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: isolated-test-only
+          POSTGRES_DB: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Isolated SQLite, Streamlit and simulated SDK tests
+        run: python -m pytest tests/test_ai_assistant.py tests/test_permissions.py tests/test_configurable_approval_limit.py tests/test_e2e_workflow_enhancements.py tests/test_reports.py -q
+      - name: Real disposable PostgreSQL tests (no model calls)
+        env:
+          PROCUREFLOW_AI_TEST_POSTGRES_URL: postgresql://postgres:isolated-test-only@127.0.0.1:5432/postgres
+        run: python -m pytest tests/test_ai_assistant_postgres.py -q
