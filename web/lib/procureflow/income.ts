@@ -1,3 +1,4 @@
+import { APPROVED_COMMITMENT_STATUSES } from "./financial-definitions";
 import { randomUUID } from "node:crypto";
 import { db } from "@/lib/db";
 import type { CurrentUser } from "@/lib/auth";
@@ -116,7 +117,7 @@ export async function getIncomeWorkspace(user: CurrentUser, filters: IncomeFilte
       WHERE to_char(COALESCE(approved_at,updated_at,created_at),'YYYY-MM')=${monthKey}
         AND (${allDepartments}::boolean OR department_project=${department})
         AND (${anyProject}::boolean OR department_project ILIKE ${projectLike})
-        AND status IN ('Approved','Awaiting Payment','Approved for Payment')
+        AND status IN ${sql(APPROVED_COMMITMENT_STATUSES)}
     `,
     sql<{ amount: string | number }[]>`
       SELECT COALESCE(SUM(estimated_amount),0) amount

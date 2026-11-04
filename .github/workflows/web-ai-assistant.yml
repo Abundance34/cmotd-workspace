@@ -1,0 +1,48 @@
+name: Web AI Assistant
+on:
+  push:
+    branches: [feat/procureflow-web-ai-assistant]
+  pull_request:
+    paths: ['web/**', '.github/workflows/web-ai-assistant.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: isolated-test-only
+          POSTGRES_DB: assistant_test
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - name: Actual PostgreSQL 18, permissions, reports and simulated Agents SDK
+        run: npm run test:assistant
+        env:
+          ASSISTANT_TEST_DATABASE_URL: postgresql://postgres:isolated-test-only@127.0.0.1:5432/assistant_test
+      - run: npx playwright install --with-deps chromium
+      - name: Isolated browser tests
+        run: npx playwright test
+      - name: Production build including historical overlays
+        run: npm run build
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: assistant-ui-test-results
+          path: web/test-results/

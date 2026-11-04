@@ -6,20 +6,31 @@
     "dev": "next dev",
     "build": "node scripts/apply-build-parity.mjs && next build",
     "start": "next start",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:assistant": "node --import tsx --conditions=react-server --test tests/assistant.test.ts"
   },
   "dependencies": {
     "@node-rs/argon2": "latest",
+    "@openai/agents": "0.21.0",
     "@types/node": "latest",
     "@types/react": "latest",
     "@types/react-dom": "latest",
     "lucide-react": "latest",
     "next": "16.2.9",
+    "openai": "7.50.0",
     "pdf-lib": "1.17.1",
     "postgres": "latest",
     "react": "19.2.0",
     "react-dom": "19.2.0",
+    "server-only": "0.0.1",
     "typescript": "5.9.3",
-    "xlsx": "latest"
+    "xlsx": "latest",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.5.15",
+    "@playwright/test": "1.64.1",
+    "esbuild": "0.28.2",
+    "tsx": "4.23.15"
   }
 }

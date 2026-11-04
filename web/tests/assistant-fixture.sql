@@ -1,0 +1,12 @@
+CREATE TABLE users(id BIGINT PRIMARY KEY,username TEXT,role TEXT,is_active BOOLEAN DEFAULT TRUE,account_locked BOOLEAN DEFAULT FALSE,must_change_password BOOLEAN DEFAULT FALSE);
+CREATE TABLE user_sessions(id BIGSERIAL PRIMARY KEY,session_token TEXT,user_id BIGINT,status TEXT,logout_at TIMESTAMPTZ,expires_at TIMESTAMPTZ);
+CREATE TABLE role_permissions(role_name TEXT,permission_name TEXT);
+CREATE TABLE vendors(id BIGINT PRIMARY KEY,name TEXT);
+CREATE TABLE purchase_requests(id BIGINT PRIMARY KEY,request_no TEXT,department_project TEXT,status TEXT,next_role TEXT,estimated_amount NUMERIC(18,2),created_at TIMESTAMPTZ,updated_at TIMESTAMPTZ,approved_at TIMESTAMPTZ,paid_at TIMESTAMPTZ,payment_status TEXT,selected_vendor_id BIGINT);
+CREATE TABLE purchase_orders(id BIGINT PRIMARY KEY,request_id BIGINT);
+CREATE TABLE payments(id BIGINT PRIMARY KEY,payment_no TEXT,request_id BIGINT,po_id BIGINT,vendor_id BIGINT,amount NUMERIC(18,2),currency TEXT,status TEXT,payment_date DATE,created_at TIMESTAMPTZ,receipt_id BIGINT,proof_of_payment_receipt_id BIGINT,vendor_receipt_id BIGINT);
+CREATE TABLE receipt_records(id BIGINT PRIMARY KEY,request_id BIGINT,payment_id BIGINT,linked_payment_id BIGINT,status TEXT,file_path TEXT,document_category TEXT);
+CREATE TABLE workflow_events(id BIGINT PRIMARY KEY,entity_type TEXT,entity_id BIGINT,event TEXT,status TEXT,note TEXT,created_at TIMESTAMPTZ);
+CREATE TABLE approval_history(id BIGINT PRIMARY KEY,entity_type TEXT,entity_id BIGINT,action TEXT,status_before TEXT,status_after TEXT,reason TEXT,created_at TIMESTAMPTZ);
+CREATE TABLE notifications(id BIGSERIAL PRIMARY KEY);
+CREATE TABLE audit_events(id BIGSERIAL PRIMARY KEY,occurred_at TIMESTAMPTZ,correlation_id TEXT,entity_type TEXT,entity_id TEXT,entity_reference TEXT,actor_user_id BIGINT,actor_username TEXT,actor_role TEXT,action TEXT,outcome TEXT,severity TEXT,source TEXT,before_values_redacted_json JSONB,after_values_redacted_json JSONB,metadata_redacted_json JSONB,reason_or_comment TEXT,canonical_payload_json JSONB,previous_event_hash TEXT,record_hash TEXT,record_signature TEXT,signature_key_version TEXT,created_at TIMESTAMPTZ);

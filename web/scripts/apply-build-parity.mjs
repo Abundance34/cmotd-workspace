@@ -89,6 +89,10 @@ function makePortable(source) {
   return output;
 }
 
+function applyAIAssistant() {
+  const run=spawnSync(process.execPath,[path.join(root,"scripts","apply-ai-assistant.mjs")],{cwd:root,stdio:"inherit"});
+  if(run.error || run.status!==0)throw new Error("Assistant overlay failed.");
+}
 function applyAdminWorkspaceMirror() {
   const script=path.join(root,"scripts","apply-admin-workspace-mirror.mjs");
   if(!fs.existsSync(script))throw new Error("Missing Admin workspace mirror overlay.");
@@ -106,6 +110,7 @@ function applyExpenseReconciliation() {
 if (alreadyMaterialized()) {
   applyExpenseReconciliation();
   applyAdminWorkspaceMirror();
+  applyAIAssistant();
   console.log("ProcureFlow production parity is already materialized; expense reconciliation and Admin mirror applied.");
   process.exit(0);
 }
@@ -133,6 +138,7 @@ for (const scriptName of scripts) {
 
 applyExpenseReconciliation();
 applyAdminWorkspaceMirror();
+applyAIAssistant();
 
 if (!alreadyMaterialized()) throw new Error("ProcureFlow parity scripts completed but the final UI markers were not materialized.");
 
