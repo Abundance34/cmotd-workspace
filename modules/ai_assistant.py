@@ -97,7 +97,7 @@ def render_ai_assistant():
                             item["text"] + " [" + ", ".join(item["evidence_ids"]) + "]"
                         )
             for limitation in answer["limitations"]:
-                st.caption(limitation)
+                st.text(limitation)
             for evidence in result["evidence"]:
                 st.caption(
                     f"{evidence['evidence_id']} · {evidence['tool']} · Period: {evidence['period']} · Retrieved: {evidence['retrieved_at']}"
