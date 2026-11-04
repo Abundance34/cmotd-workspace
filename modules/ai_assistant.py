@@ -59,7 +59,7 @@ def render_ai_assistant():
             with st.spinner("Checking records…"):
                 submit(
                     st.session_state,
-                    f"Today in Africa/Lagos: {today.isoformat()}. {question}",
+                    question,
                     run_id,
                 )
         except AssistantUnavailable as exc:

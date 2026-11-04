@@ -98,6 +98,13 @@ For a future authorized Cloud Run rollout, map a Secret Manager version to serve
 
 ## Validation
 
+Verified on 2026-11-04:
+
+- 64 focused SQLite, Streamlit, SDK simulation and existing regression tests passed.
+- The disposable PostgreSQL 16 integration passed in [GitHub Actions](https://github.com/Abundance34/cmotd-workspace/actions/runs/41823996156), including all existing migrations, the four tools, database-enforced read-only access, standalone payments and duplicate-safe audit events.
+- The local full suite produced 153 passed, 5 failed and 1 skipped. All five failures reproduce on the unchanged baseline; the local PostgreSQL test was skipped because a local server could not start in this workspace. Its CI execution passed separately.
+- No live OpenAI model, production database or production deployment was used.
+
 Run the isolated assistant and relevant existing regression tests:
 
 ```bash

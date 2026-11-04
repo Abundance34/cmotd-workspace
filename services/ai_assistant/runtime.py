@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field
 
-from .access import Settings, authorize, AssistantUnavailable
+from .access import Settings, authorize, AssistantUnavailable, utc_now
 from .data import Records
 from .privacy import mask_text
 from . import state
@@ -186,6 +187,11 @@ def submit(
     previous = [m["question"] for m in local["messages"][-2:]]
     model_input = json.dumps(
         {
+            "current_date": utc_now()
+            .astimezone(ZoneInfo("Africa/Lagos"))
+            .date()
+            .isoformat(),
+            "timezone": "Africa/Lagos",
             "previous_user_questions_for_reference_only": previous,
             "question": safe_prompt,
         }
