@@ -9,6 +9,7 @@ import shutil
 from uuid import uuid4
 
 import pytest
+import streamlit  # Load the real UI before legacy tests install a fallback stub.
 from core import db
 from services.ai_assistant.access import (
     Settings,

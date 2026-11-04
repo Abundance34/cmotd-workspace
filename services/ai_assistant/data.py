@@ -457,7 +457,7 @@ class Records:
             items = []
             for row in rows:
                 found = c.execute(
-                    """SELECT DISTINCT document_category FROM receipt_records WHERE status<>'Superseded' AND file_path IS NOT NULL AND file_path<>'' AND (request_id=? OR (request_id IS NULL AND ? IS NULL)) AND (payment_id=? OR linked_payment_id=? OR (payment_id IS NULL AND linked_payment_id IS NULL AND request_id IS NOT NULL))""",
+                    """SELECT DISTINCT document_category FROM receipt_records WHERE status<>'Superseded' AND file_path IS NOT NULL AND file_path<>'' AND (request_id=? OR (request_id IS NULL AND CAST(? AS BIGINT) IS NULL)) AND (payment_id=? OR linked_payment_id=? OR (payment_id IS NULL AND linked_payment_id IS NULL AND request_id IS NOT NULL))""",
                     (row["request_id"], row["request_id"], row["id"], row["id"]),
                 ).fetchall()
                 item = _payment(row)

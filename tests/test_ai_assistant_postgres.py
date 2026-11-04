@@ -49,7 +49,7 @@ def test_postgres_assistant_reads_and_audit(monkeypatch):
         # All existing migrations, plus the assistant metadata migration.
         apply_postgres_migrations()
         db.run_query(
-            "INSERT INTO roles(name,description) VALUES('Admin','Test') ON CONFLICT DO NOTHING"
+            "INSERT INTO roles(name,description,created_at) VALUES('Admin','Test',CURRENT_TIMESTAMP) ON CONFLICT DO NOTHING"
         )
         uid = db.run_insert(
             "INSERT INTO users(username,full_name,password_hash,role,is_active,must_change_password,created_at) VALUES('assistant-test','Test Admin','not-a-login','Admin',1,0,?)",
@@ -93,11 +93,15 @@ def test_postgres_assistant_reads_and_audit(monkeypatch):
             ]["paid_spending_by_currency"][0]["amount"]
             == "125.00"
         )
+        db.run_insert(
+            "INSERT INTO payments(payment_no,amount,currency,status,payment_date,created_at) VALUES('STANDALONE',50,'NGN','Paid','2026-10-12',?)",
+            (ts,),
+        )
         assert (
             json.loads(records.missing_receipts())["recorded_facts"][
                 "missing_payment_count"
             ]
-            == 1
+            == 2
         )
         with read_connection() as c:
             assert c.execute("SHOW transaction_read_only").fetchone()[0] == "on"

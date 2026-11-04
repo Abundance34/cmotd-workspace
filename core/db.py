@@ -3685,7 +3685,7 @@ def read_only_connection():
     conn = get_conn()
     try:
         if is_postgres():
-            conn.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             conn.execute("SET LOCAL statement_timeout = '5000ms'")
         else:
             conn.execute("PRAGMA query_only = ON")
