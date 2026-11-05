@@ -73,6 +73,23 @@ test("future tenant schema fails closed; identity scope isolates users and sessi
 test("procurement connections are database-enforced read only", async () => {
   await assert.rejects(database.transaction(true, tx => tx.query("UPDATE payments SET status='Approved'")), /read.only/i);
 });
+test("cancellation stops subsequent record queries and withholds partial evidence", async () => {
+  const controller = new AbortController();
+  let recordQueries = 0;
+  const interrupted: Database = { ...database, transaction: (readOnly, action) => database.transaction(readOnly, tx => action({
+    query: async (sql, params) => {
+      const rows = await tx.query(sql, params);
+      if (sql.includes("FROM purchase_requests")) { recordQueries++; controller.abort(); }
+      return rows;
+    },
+  })) };
+  const r = new Records(interrupted, tokenHash, config, controller.signal);
+  await assert.rejects(r.pending(), /abort/i);
+  assert.equal(recordQueries, 1);
+  assert.equal(r.evidence.length, 0);
+  await assert.rejects(r.pending(), /abort/i);
+  assert.equal(recordQueries, 1);
+});
 test("empty records and nonexistent requests are explicit", async () => {
   assert.equal(facts(await records().pending()).counts.pending_requests, 0);
   assert.equal(facts(await records().history(99)).found, false);

@@ -40,7 +40,12 @@ export class Records {
     if (++this.calls > 5) throw new AssistantError("Tool limit reached. Ask a narrower question.");
     const facts = await this.database.transaction(true, async tx => {
       await authorize(tx, this.tokenHash, this.config);
-      return fn(tx);
+      return fn({ query: async (text, params) => {
+        this.signal?.throwIfAborted();
+        const rows = await tx.query(text, params);
+        this.signal?.throwIfAborted();
+        return rows;
+      } });
     });
     this.signal?.throwIfAborted();
     const evidence = { id: `E${this.evidence.length + 1}`, tool, period, retrievedAt: new Date().toISOString(), facts };
