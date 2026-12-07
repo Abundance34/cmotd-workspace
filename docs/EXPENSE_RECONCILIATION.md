@@ -5,7 +5,7 @@ This module accounts for real spending against a previously approved purchase re
 
 ## Roles
 - Facility Manager, ICT, Logistics Manager, Procurement Manager: start a report **only against a request originally made by that user**, edit/save drafts, upload purchase receipts, submit, and provide refund transfer evidence when required.
-- Procurement Manager: independently review reports submitted by Facility, ICT, and Logistics users whose request is assigned to them. Can approve expenses, return for correction, or reject with a mandatory reason.
+- Procurement Manager: independently review reports submitted by Facility, ICT, and Logistics users whose request is assigned to them. If the assigned manager is absent/inactive, route to the sole active Procurement Manager if there is exactly one; otherwise notify Admin to resolve assignment, without granting broad access. Can approve expenses, return for correction, or reject with a mandatory reason.
 - Approver / MD: independently review Procurement Manager-originated reconciliations, including rejection/correction; no Procurement self-approval.
 - Finance: classifies post-approval funding as *Budget Only* or *Employee Advance*, records actual **Finance-confirmed** amount released and disbursement reference, verifies incoming refunds and rejects unverifiable transfer proof.
 - Admin / Auditor: read-only historical oversight through the register.
@@ -23,7 +23,9 @@ A rejected refund submission does **not** count as money received. Partially ver
 - Budget difference = original approved amount − actual expense total.
 - Verified refund due = Finance-confirmed employee advance − actual expenditure − bank-verified refunds.
 - Savings require no cash refund **unless an employee advance is confirmed by Finance**. Vendor payments are not employee advances.
-- Expense totals above approved requests cannot be submitted through this ordinary workflow; they require separate exception authorization.
+- Over-budget reports are submitted with mandatory explanations and receipts; Procurement verifies and forwards them to the Approver for independent exception authorization. Procurement-originated reports go directly to the Approver. Finance cannot verify over-budget reports without recorded exception approval.
+- Each line must explicitly confirm actuals (including genuine zero); changed quantity/price requires a line-specific reason. Total variance or zero spend requires an overall explanation.
+- Submit saves current entries and validates in one transaction. Never-submitted drafts can be archived, preserving evidence and audit history; the request becomes eligible for a new draft.
 - Reported expenses require at least one purchase receipt file before submission.
 - Refunds require a bank transfer date, reference, amount, and separate proof; Finance must explicitly verify arrival in the company account.
 - Supporting files are PDF/JPEG/PNG/WebP up to 2.5 MB. Stored as BYTEA with SHA-256 fingerprint. Access is authenticated and role/record-scoped.
@@ -53,3 +55,6 @@ Each server-side write verifies the audit signing key, ownership/role, status tr
 
 ## Limitations
 This module does not automatically import a bank feed or prove money was received based solely on employee-uploaded evidence. Finance must compare transactions with bank records. It also does not rewrite the existing purchase request's approval status, previously recorded vendor payments, or cash-advance ledger entries. Those records remain separate audit evidence.
+
+## Release gate
+Apply migration `012_expense_reconciliation_controls.sql` to the verified production database before promoting the new application. Do not deploy against an unverified database. Legacy zero lines are not assumed confirmed; return incomplete previously submitted reports for correction. The exception process records authorization only; no automatic transfer or reimbursement is initiated.

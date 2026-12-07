@@ -6,6 +6,12 @@ on:
     paths:
       - "web/**"
       - ".github/workflows/web-typecheck.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "web/**"
+      - "migrations/postgresql/012_expense_reconciliation_controls.sql"
+      - ".github/workflows/web-typecheck.yml"
   workflow_dispatch:
 
 permissions:
@@ -28,6 +34,8 @@ jobs:
           cache-dependency-path: web/package.json
       - name: Install dependencies
         run: npm install --ignore-scripts
+      - name: Reconciliation financial validation tests
+        run: node --experimental-strip-types --test scripts/expense-reconciliation-rules.test.mjs
       - name: Build production UI
         run: npm run build
       - name: Typecheck materialized UI

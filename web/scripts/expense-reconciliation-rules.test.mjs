@@ -1,0 +1,11 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {budgetVariance,validateExpenseLines} from "../lib/procureflow/expense-reconciliation-rules.ts";
+const line={actual_entered:true,actual_quantity:5,actual_unit_price:10000,actual_total:50000,budget_quantity:5,budget_unit_price:10000,item_name:"Lunch"};
+test("positive under, negative over, exact and decimal-safe",()=>{assert.equal(budgetVariance(621000,580000),41000);assert.equal(budgetVariance(621000,650000),-29000);assert.equal(budgetVariance(621000,621000),0);assert.equal(budgetVariance(0.3,0.1),0.2);});
+test("exact budget permits no explanation",()=>validateExpenseLines([line],50000,50000,""));
+test("unentered lines are rejected",()=>assert.throws(()=>validateExpenseLines([{...line,actual_entered:false}],50000,50000,""),/Confirm actual/));
+test("zero is explicit and requires both explanations",()=>{const zero={...line,actual_quantity:0,actual_unit_price:0,actual_total:0,note:"No purchase made"};assert.throws(()=>validateExpenseLines([zero],50000,0,""),/explanation/);validateExpenseLines([zero],50000,0,"Event was cancelled");});
+test("under and over budget require explanations",()=>{for(const price of [9000,11000]){const changed={...line,actual_unit_price:price,actual_total:price*5};assert.throws(()=>validateExpenseLines([changed],50000,price*5,"Price changed"),/quantity or price difference/);assert.throws(()=>validateExpenseLines([{...changed,note:"Supplier price changed"}],50000,price*5,""),/explanation/);validateExpenseLines([{...changed,note:"Supplier price changed"}],50000,price*5,"Supplier price changed");}});
+test("offsetting item changes still require line reasons",()=>{assert.throws(()=>validateExpenseLines([{...line,actual_unit_price:9000,actual_total:45000},{...line,actual_unit_price:11000,actual_total:55000}],100000,100000,""),/quantity or price difference/);});
+test("saved totals must match",()=>assert.throws(()=>validateExpenseLines([line],50000,49999,""),/does not match/));
