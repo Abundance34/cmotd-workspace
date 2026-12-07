@@ -20,6 +20,7 @@ function reason(v:unknown){const s=clean(v,1200);if(s.length<8)throw new Error("
 function canCreate(user:CurrentUser){return EMPLOYEE_ROLES.includes(user.role);}
 function reviewerRole(user:CurrentUser){return user.role==="Procurement Manager"?"Approver":"Procurement Manager";}
 function accessible(user:CurrentUser,r:any){
+  if(r.status==="Deleted Draft")return user.role==="Admin"||user.role==="Auditor";
   if(user.role==="Finance"||user.role==="Admin"||user.role==="Auditor"||user.role==="Approver")return true;
   if(user.role==="Procurement Manager")return Number(r.creator_id)===user.id||(r.status!=="Deleted Draft"&&Number(r.effective_procurement_manager_id)===user.id);
   return Number(r.creator_id)===user.id;
@@ -37,7 +38,7 @@ async function notify(tx:any,who:"creator"|"procurement"|"approver"|"finance",r:
   VALUES (NULL,'Admin','Expense reconciliation needs reviewer assignment',${r.reconciliation_no+" — original request needs an active Procurement Manager."},'Expense Reconciliation',${r.id},FALSE,FALSE,'Normal','in_app',FALSE,FALSE,'Open','Expense Reconciliation',NOW())`;
   return;
  }
- const role=who==="procurement"?"Procurement Manager":who==="approver"?"Approver":who==="finance"?"Finance":null;
+ const role=who==="procurement"&&target?null:who==="approver"?"Approver":who==="finance"?"Finance":null;
  await tx`INSERT INTO notifications(user_id,role,title,message,entity_type,entity_id,is_read,popup_shown,importance,delivery_channel,push_sent,email_sent,action_label,section_target,created_at)
  VALUES (${target},${role},${title},${message},'Expense Reconciliation',${r.id},FALSE,FALSE,'Normal','in_app',FALSE,FALSE,'Open','Expense Reconciliation',NOW())`;
 }
@@ -152,10 +153,11 @@ export async function runExpenseReconciliationAction(user:CurrentUser,action:str
    let total=0;
    for(const item of rows){
     const changed=requested.get(Number(item.id));if(!changed)throw new Error("An original request item is missing.");
+    if(changed.actualQuantity===null||changed.actualQuantity===undefined||changed.actualQuantity===""||changed.actualUnitPrice===null||changed.actualUnitPrice===undefined||changed.actualUnitPrice==="")throw new Error("Enter a quantity and unit price; use explicit zero for an unpurchased item.");
     if(typeof changed.entered!=="boolean")throw new Error("Confirm the actual quantities and prices for each item.");
     const qty=quantity(changed.actualQuantity);
     const price=amount(changed.actualUnitPrice,"unit price");
-    const line=amount(qty*price,"line total");
+    const line=amount(Math.round(qty*price*100)/100,"line total");
     total+=line;
     await tx`UPDATE expense_reconciliation_items SET actual_quantity=${qty},actual_unit_price=${price},actual_total=${line},note=${clean(changed.note,500)||null},actual_entered=${changed.entered} WHERE id=${item.id}`;
    }
@@ -231,6 +233,7 @@ export async function runExpenseReconciliationAction(user:CurrentUser,action:str
    if(type==="Employee Advance"&&(released<=0||reference.length<5))throw new Error("Finance must confirm the advance amount and enter the disbursement reference.");
    if(type==="Employee Advance"&&released<Number(r.actual_total))throw new Error("Confirmed advance is less than reported expenses. Resolve the shortfall before confirming.");
    const over=budgetVariance(Number(r.original_approved_amount),Number(r.actual_total))<0;
+   if(over&&type==="Budget Only"&&(reference.length<5||note.length<8))throw new Error("For an authorized over-budget report without an employee advance, Finance must enter a verified settlement reference and explanation.");
    if(over&&!r.exception_approved_at)throw new Error("An over-budget report requires independent exception approval before Finance verification.");
    const cap=over?Number(r.actual_total):Number(r.original_approved_amount);
    if(type==="Employee Advance"&&released>cap+0.001)throw new Error("Confirmed advance exceeds the authorized amount.");
