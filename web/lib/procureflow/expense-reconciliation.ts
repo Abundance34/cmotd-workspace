@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { db } from "@/lib/db";
 import type { CurrentUser } from "@/lib/auth";
 import { appendAuditEvent } from "./audit";
+import { validateExpenseLines, budgetVariance } from "./expense-reconciliation-rules";
 
 const EMPLOYEE_ROLES = ["Facility Manager","ICT","Logistics Officer","Procurement Manager"];
 const OBSERVER_ROLES = ["Finance","Approver","Admin","Auditor"];
@@ -18,12 +19,9 @@ function quantity(v:unknown){const n=Number(v);if(!Number.isFinite(n)||n<0||n>10
 function reason(v:unknown){const s=clean(v,1200);if(s.length<8)throw new Error("Please enter a clear reason of at least 8 characters.");return s;}
 function canCreate(user:CurrentUser){return EMPLOYEE_ROLES.includes(user.role);}
 function reviewerRole(user:CurrentUser){return user.role==="Procurement Manager"?"Approver":"Procurement Manager";}
-function allowed(user:CurrentUser,r:any){return OBSERVER_ROLES.includes(user.role)
-  ? (user.role==="Procurement Manager" ? Number(r.assigned_procurement_manager_id)===user.id : true)
-  : Number(r.creator_id)===user.id || (user.role==="Procurement Manager" && Number(r.assigned_procurement_manager_id)===user.id);}
 function accessible(user:CurrentUser,r:any){
   if(user.role==="Finance"||user.role==="Admin"||user.role==="Auditor"||user.role==="Approver")return true;
-  if(user.role==="Procurement Manager")return Number(r.creator_id)===user.id||Number(r.assigned_procurement_manager_id)===user.id;
+  if(user.role==="Procurement Manager")return Number(r.creator_id)===user.id||(r.status!=="Deleted Draft"&&Number(r.effective_procurement_manager_id)===user.id);
   return Number(r.creator_id)===user.id;
 }
 async function event(tx:any,user:CurrentUser,r:any,action:string,afterStatus:string,note=""){
@@ -33,7 +31,12 @@ async function event(tx:any,user:CurrentUser,r:any,action:string,afterStatus:str
  await appendAuditEvent(tx,{action,entityType:"Expense Reconciliation",entityId:Number(r.id),entityReference:r.reconciliation_no,actorUserId:user.id,actorUsername:user.username,actorRole:user.role,beforeValues:{status:r.status},afterValues:{status:afterStatus},reasonOrComment:note||action,source:"nextjs"});
 }
 async function notify(tx:any,who:"creator"|"procurement"|"approver"|"finance",r:any,title:string,message:string){
- const target=who==="creator"?Number(r.creator_id):null;
+ const target=who==="creator"?Number(r.creator_id):who==="procurement"?Number(r.effective_procurement_manager_id)||null:null;
+ if(who==="procurement"&&!target){
+  await tx`INSERT INTO notifications(user_id,role,title,message,entity_type,entity_id,is_read,popup_shown,importance,delivery_channel,push_sent,email_sent,action_label,section_target,created_at)
+  VALUES (NULL,'Admin','Expense reconciliation needs reviewer assignment',${r.reconciliation_no+" — original request needs an active Procurement Manager."},'Expense Reconciliation',${r.id},FALSE,FALSE,'Normal','in_app',FALSE,FALSE,'Open','Expense Reconciliation',NOW())`;
+  return;
+ }
  const role=who==="procurement"?"Procurement Manager":who==="approver"?"Approver":who==="finance"?"Finance":null;
  await tx`INSERT INTO notifications(user_id,role,title,message,entity_type,entity_id,is_read,popup_shown,importance,delivery_channel,push_sent,email_sent,action_label,section_target,created_at)
  VALUES (${target},${role},${title},${message},'Expense Reconciliation',${r.id},FALSE,FALSE,'Normal','in_app',FALSE,FALSE,'Open','Expense Reconciliation',NOW())`;
@@ -54,7 +57,7 @@ function uploadFile(input:any){
  if(!(mimeType==="application/pdf"&&pdf||mimeType==="image/png"&&png||mimeType==="image/jpeg"&&jpg||mimeType==="image/webp"&&webp))throw new Error("The selected file does not match its declared format.");
  return {fileName,mimeType,base64,bytes:bytes.length,checksum:createHash("sha256").update(bytes).digest("hex")};
 }
-async function getRow(tx:any,idValue:number){const rows=await tx<any[]>`SELECT er.*,pr.request_no,pr.assigned_procurement_manager_id FROM expense_reconciliations er JOIN purchase_requests pr ON pr.id=er.request_id WHERE er.id=${idValue} FOR UPDATE OF er`;if(!rows[0])throw new Error("Reconciliation not found.");return rows[0];}
+async function getRow(tx:any,idValue:number){const rows=await tx<any[]>`SELECT er.*,pr.request_no,pr.assigned_procurement_manager_id,COALESCE((SELECT u.id FROM users u WHERE u.id=pr.assigned_procurement_manager_id AND u.role='Procurement Manager' AND u.is_active=TRUE),(SELECT MIN(u.id) FROM users u WHERE u.role='Procurement Manager' AND u.is_active=TRUE HAVING COUNT(*)=1)) effective_procurement_manager_id FROM expense_reconciliations er JOIN purchase_requests pr ON pr.id=er.request_id WHERE er.id=${idValue} FOR UPDATE OF er`;if(!rows[0])throw new Error("Reconciliation not found.");return rows[0];}
 async function setStatus(tx:any,r:any,status:string,extra?:string){await tx`UPDATE expense_reconciliations SET status=${status},updated_at=NOW() WHERE id=${r.id}`;}
 async function totals(tx:any,r:any){
  const rows=await tx<any[]>`SELECT COALESCE(SUM(actual_total),0) total FROM expense_reconciliation_items WHERE reconciliation_id=${r.id}`;
@@ -69,16 +72,17 @@ export async function getExpenseReconciliationData(user:CurrentUser){
  if(![...EMPLOYEE_ROLES,...OBSERVER_ROLES].includes(user.role))throw new Error("Access denied.");
  const sql=db();
  const rows=await sql<any[]>`
- SELECT er.*,pr.request_no,pr.category request_category,pr.department_project,pr.justification,pr.assigned_procurement_manager_id,
+ SELECT er.*,pr.request_no,pr.category request_category,pr.department_project,pr.justification,pr.assigned_procurement_manager_id,COALESCE((SELECT u.id FROM users u WHERE u.id=pr.assigned_procurement_manager_id AND u.role='Procurement Manager' AND u.is_active=TRUE),(SELECT MIN(u.id) FROM users u WHERE u.role='Procurement Manager' AND u.is_active=TRUE HAVING COUNT(*)=1)) effective_procurement_manager_id,
         cu.full_name creator_name,rv.full_name reviewer_name
  FROM expense_reconciliations er JOIN purchase_requests pr ON pr.id=er.request_id
  LEFT JOIN users cu ON cu.id=er.creator_id LEFT JOIN users rv ON rv.id=er.reviewer_id
- WHERE ${user.role==="Admin"||user.role==="Auditor"||user.role==="Finance"||user.role==="Approver"}
+ WHERE (${user.role==="Admin"||user.role==="Auditor"} OR (er.status<>'Deleted Draft' AND (
+ ${user.role==="Finance"||user.role==="Approver"}
  OR er.creator_id=${user.id}
- OR (${user.role==="Procurement Manager"} AND pr.assigned_procurement_manager_id=${user.id})
+ OR (${user.role==="Procurement Manager"} AND COALESCE((SELECT u.id FROM users u WHERE u.id=pr.assigned_procurement_manager_id AND u.role='Procurement Manager' AND u.is_active=TRUE),(SELECT MIN(u.id) FROM users u WHERE u.role='Procurement Manager' AND u.is_active=TRUE HAVING COUNT(*)=1))=${user.id}))))
  ORDER BY er.updated_at DESC,er.id DESC LIMIT 300`;
  const ids=rows.map(r=>Number(r.id));
- const items=ids.length?await sql<any[]>`SELECT id,reconciliation_id,request_item_id,item_name,item_description,budget_quantity,budget_unit_price,budget_total,actual_quantity,actual_unit_price,actual_total,note FROM expense_reconciliation_items WHERE reconciliation_id IN ${sql(ids)} ORDER BY id`:[];
+ const items=ids.length?await sql<any[]>`SELECT id,reconciliation_id,request_item_id,item_name,item_description,budget_quantity,budget_unit_price,budget_total,actual_quantity,actual_unit_price,actual_total,note,actual_entered FROM expense_reconciliation_items WHERE reconciliation_id IN ${sql(ids)} ORDER BY id`:[];
  const refunds=ids.length?await sql<any[]>`SELECT id,reconciliation_id,amount,transfer_reference,transfer_date,note,status,submitted_by,reviewed_by,review_note,submitted_at,reviewed_at FROM expense_reconciliation_refunds WHERE reconciliation_id IN ${sql(ids)} ORDER BY id DESC`:[];
  const evidence=ids.length?await sql<any[]>`SELECT id,reconciliation_id,refund_id,kind,file_name,mime_type,byte_length,uploaded_by,created_at FROM expense_reconciliation_evidence WHERE reconciliation_id IN ${sql(ids)} ORDER BY created_at DESC`:[];
  const events=ids.length?await sql<any[]>`SELECT ev.*,u.full_name actor_name,u.role actor_role FROM expense_reconciliation_events ev LEFT JOIN users u ON u.id=ev.actor_id WHERE ev.reconciliation_id IN ${sql(ids)} ORDER BY ev.created_at DESC,ev.id DESC`:[];
@@ -89,7 +93,7 @@ export async function getExpenseReconciliationData(user:CurrentUser){
  AND (pr.approved_at IS NOT NULL OR pr.status IN ${sql(APPROVED_REQUEST)})
  AND pr.approval_rescinded_at IS NULL
  AND COALESCE(pr.status,'') NOT IN ('Draft','Rejected','Cancelled','Deleted Draft','Returned for Correction','Sent for Procurement Review','Submitted for Approval','Pending Approval','Pending Approver/MD Approval')
- AND NOT EXISTS(SELECT 1 FROM expense_reconciliations er WHERE er.request_id=pr.id)
+ AND NOT EXISTS(SELECT 1 FROM expense_reconciliations er WHERE er.request_id=pr.id AND er.status<>'Deleted Draft')
  AND EXISTS(SELECT 1 FROM purchase_request_items pi WHERE pi.request_id=pr.id)
  ORDER BY COALESCE(pr.approved_at,pr.updated_at,pr.created_at) DESC LIMIT 200`:[];
  return {records:rows.map(r=>({...r,id:Number(r.id),request_id:Number(r.request_id),creator_id:Number(r.creator_id),original_approved_amount:Number(r.original_approved_amount),actual_total:Number(r.actual_total),released_amount:Number(r.released_amount)})),
@@ -103,7 +107,7 @@ export async function getExpenseReconciliationData(user:CurrentUser){
 
 export async function getExpenseEvidence(user:CurrentUser,evidenceId:number){
  const sql=db();
- const rows=await sql<any[]>`SELECT ev.*,er.creator_id,pr.assigned_procurement_manager_id FROM expense_reconciliation_evidence ev JOIN expense_reconciliations er ON er.id=ev.reconciliation_id JOIN purchase_requests pr ON pr.id=er.request_id WHERE ev.id=${evidenceId}`;
+ const rows=await sql<any[]>`SELECT ev.*,er.creator_id,er.status,pr.assigned_procurement_manager_id,COALESCE((SELECT u.id FROM users u WHERE u.id=pr.assigned_procurement_manager_id AND u.role='Procurement Manager' AND u.is_active=TRUE),(SELECT MIN(u.id) FROM users u WHERE u.role='Procurement Manager' AND u.is_active=TRUE HAVING COUNT(*)=1)) effective_procurement_manager_id FROM expense_reconciliation_evidence ev JOIN expense_reconciliations er ON er.id=ev.reconciliation_id JOIN purchase_requests pr ON pr.id=er.request_id WHERE ev.id=${evidenceId}`;
  const item=rows[0];if(!item||!accessible(user,item))throw new Error("Evidence not found or access denied.");
  return item;
 }
@@ -119,7 +123,7 @@ export async function runExpenseReconciliationAction(user:CurrentUser,action:str
    const prs=await tx<any[]>`SELECT * FROM purchase_requests WHERE id=${requestId} FOR UPDATE`;
    const pr=prs[0];if(!pr||Number(pr.requested_by)!==user.id)throw new Error("Choose a purchase request that you created.");
    if(pr.approval_rescinded_at||!(pr.approved_at||APPROVED_REQUEST.includes(String(pr.status||"")))||["Rejected","Cancelled","Deleted Draft","Draft","Returned for Correction","Sent for Procurement Review","Submitted for Approval","Pending Approval","Pending Approver/MD Approval"].includes(String(pr.status||"")))throw new Error("Only currently approved purchase requests can be reconciled.");
-   const existing=await tx<any[]>`SELECT id FROM expense_reconciliations WHERE request_id=${requestId}`;
+   const existing=await tx<any[]>`SELECT id FROM expense_reconciliations WHERE request_id=${requestId} AND status<>'Deleted Draft'`;
    if(existing.length)throw new Error("This request already has an expense reconciliation. Open the existing draft or record.");
    const src=await tx<any[]>`SELECT * FROM purchase_request_items WHERE request_id=${requestId} ORDER BY id`;
    if(!src.length)throw new Error("This request has no item lines to reconcile.");
@@ -133,7 +137,13 @@ export async function runExpenseReconciliationAction(user:CurrentUser,action:str
   }
   const r=await getRow(tx,recordId);
   if(!accessible(user,r))throw new Error("Access denied to this reconciliation.");
-  if(action==="save"){
+  if(action==="delete-draft"){
+   if(Number(r.creator_id)!==user.id||r.status!=="Draft"||r.submitted_at)throw new Error("Only your never-submitted draft may be deleted.");
+   await tx`UPDATE expense_reconciliations SET status='Deleted Draft',updated_at=NOW() WHERE id=${r.id}`;
+   await event(tx,user,r,"Draft Deleted","Deleted Draft","Unsubmitted draft archived; original purchase request preserved.");
+   return {id:Number(r.id),status:"Deleted Draft"};
+  }
+  if(action==="save"||action==="submit"){
    if(Number(r.creator_id)!==user.id||!EDITABLE.includes(r.status))throw new Error("Only your draft or returned reconciliation can be edited.");
    const rows=await tx<any[]>`SELECT * FROM expense_reconciliation_items WHERE reconciliation_id=${r.id} ORDER BY id`;
    const input=Array.isArray(payload.items)?payload.items:[];
@@ -142,16 +152,18 @@ export async function runExpenseReconciliationAction(user:CurrentUser,action:str
    let total=0;
    for(const item of rows){
     const changed=requested.get(Number(item.id));if(!changed)throw new Error("An original request item is missing.");
+    if(typeof changed.entered!=="boolean")throw new Error("Confirm the actual quantities and prices for each item.");
     const qty=quantity(changed.actualQuantity);
     const price=amount(changed.actualUnitPrice,"unit price");
     const line=amount(qty*price,"line total");
     total+=line;
-    await tx`UPDATE expense_reconciliation_items SET actual_quantity=${qty},actual_unit_price=${price},actual_total=${line},note=${clean(changed.note,500)||null} WHERE id=${item.id}`;
+    await tx`UPDATE expense_reconciliation_items SET actual_quantity=${qty},actual_unit_price=${price},actual_total=${line},note=${clean(changed.note,500)||null},actual_entered=${changed.entered} WHERE id=${item.id}`;
    }
    total=amount(total,"total");
    await tx`UPDATE expense_reconciliations SET actual_total=${total},explanation=${clean(payload.explanation,1500)},updated_at=NOW() WHERE id=${r.id}`;
-   await event(tx,user,r,"Draft Updated",r.status,"Actual expenses updated.");
-   return {id:Number(r.id),total};
+   await event(tx,user,r,"Draft Updated",r.status,"Actual expenses updated: NGN "+total.toFixed(2));
+   if(action==="save")return {id:Number(r.id),total};
+   r.actual_total=total;r.explanation=clean(payload.explanation,1500);
   }
   if(action==="upload"){
    if(Number(r.creator_id)!==user.id||!EDITABLE.includes(r.status))throw new Error("Receipts can be uploaded while the reconciliation is being drafted or corrected.");
@@ -165,29 +177,47 @@ export async function runExpenseReconciliationAction(user:CurrentUser,action:str
    const originals=await tx<any[]>`SELECT status,approval_rescinded_at FROM purchase_requests WHERE id=${r.request_id}`;
    if(!originals[0]||originals[0].approval_rescinded_at||["Rejected","Cancelled","Deleted Draft","Draft","Returned for Correction","Sent for Procurement Review","Submitted for Approval","Pending Approval","Pending Approver/MD Approval"].includes(String(originals[0].status||"")))throw new Error("The linked request no longer has a valid approval and cannot be reconciled.");
    const actual=await totals(tx,r);
-   if(actual>Number(r.original_approved_amount)+0.001)throw new Error("Actual spending is above the approved request amount. Contact Procurement for exceptional approval first.");
+   const savedLines=await tx<any[]>`SELECT * FROM expense_reconciliation_items WHERE reconciliation_id=${r.id}`;
+   validateExpenseLines(savedLines,Number(r.original_approved_amount),actual,r.explanation);
+   const initialReviewer=user.role==="Procurement Manager"?"Approver":"Procurement Manager";
    const receipts=await tx<any[]>`SELECT COUNT(*)::int count FROM expense_reconciliation_evidence WHERE reconciliation_id=${r.id} AND kind='Expense Receipt'`;
    if(actual>0&&Number(receipts[0].count)===0)throw new Error("Upload at least one actual purchase receipt before submitting.");
    const next="Submitted";
-   await tx`UPDATE expense_reconciliations SET status=${next},actual_total=${actual},submitted_at=NOW(),updated_at=NOW() WHERE id=${r.id}`;
+   await tx`UPDATE expense_reconciliations SET status=${next},reviewer_role=${initialReviewer},exception_approved_by=NULL,exception_approved_at=NULL,actual_total=${actual},submitted_at=NOW(),updated_at=NOW() WHERE id=${r.id}`;
    await event(tx,user,r,"Submitted for Independent Review",next,"Expense report submitted.");
-   await notify(tx,r.reviewer_role==="Approver"?"approver":"procurement",r,"Expense reconciliation to review",r.reconciliation_no+" is awaiting review.");
+   await notify(tx,initialReviewer==="Approver"?"approver":"procurement",r,"Expense reconciliation to review",r.reconciliation_no+" is awaiting review.");
    return {id:Number(r.id),status:next};
   }
   if(action==="review"){
    if(!["Submitted"].includes(r.status))throw new Error("This report is no longer awaiting review.");
    if(r.reviewer_role!==user.role||Number(r.creator_id)===user.id)throw new Error("This reconciliation requires an independent "+r.reviewer_role+" reviewer.");
-   if(user.role==="Procurement Manager"&&Number(r.assigned_procurement_manager_id)!==user.id)throw new Error("This reconciliation is assigned to a different Procurement Manager.");
+   if(user.role==="Procurement Manager"&&Number(r.effective_procurement_manager_id)!==user.id)throw new Error("This reconciliation is assigned to a different Procurement Manager.");
    const decision=clean(payload.decision,20);
    if(!["approve","return","reject"].includes(decision))throw new Error("Choose Approve, Return for Correction or Reject.");
    const note=decision==="approve"?clean(payload.note,1200):reason(payload.note);
    let next=decision==="approve"?"Funding Verification Pending":decision==="return"?"Returned for Correction":"Rejected";
    if(decision==="approve"){
+    const reviewLines=await tx<any[]>`SELECT * FROM expense_reconciliation_items WHERE reconciliation_id=${r.id}`;
+    validateExpenseLines(reviewLines,Number(r.original_approved_amount),Number(r.actual_total),r.explanation);
     const receipt=await tx<any[]>`SELECT COUNT(*)::int n FROM expense_reconciliation_evidence WHERE reconciliation_id=${r.id} AND kind='Expense Receipt'`;
     if(Number(r.actual_total)>0&&Number(receipt[0].n)===0)throw new Error("Purchase receipts are required for expenditure approval.");
    }
+   const over=budgetVariance(Number(r.original_approved_amount),Number(r.actual_total))<0;
+   if(decision==="approve"&&over&&user.role==="Procurement Manager"){
+    await tx`UPDATE expense_reconciliations SET reviewer_role='Approver',reviewer_id=${user.id},reviewed_at=NOW(),procurement_note=${note||null},updated_at=NOW() WHERE id=${r.id}`;
+    await event(tx,user,r,"Over-budget Expenses Verified; Exception Requested","Submitted",note||"Forwarded for independent exception authorization.");
+    await notify(tx,"approver",r,"Over-budget expense exception awaiting approval",r.reconciliation_no);
+    await notify(tx,"creator",r,"Over-budget report forwarded",r.reconciliation_no);
+    return {id:Number(r.id),status:"Submitted"};
+   }
+   if(decision==="approve"&&over&&user.role==="Approver"){
+    const exceptionNote=reason(payload.note);
+    await tx`UPDATE expense_reconciliations SET exception_approved_by=${user.id},exception_approved_at=NOW() WHERE id=${r.id}`;
+    await event(tx,user,r,"Over-budget Exception Authorized","Submitted",exceptionNote);
+   }
    await tx`UPDATE expense_reconciliations SET status=${next},reviewer_id=${user.id},reviewed_at=NOW(),procurement_note=${note||null},rejection_reason=${decision==="reject"?note:null},updated_at=NOW() WHERE id=${r.id}`;
    await event(tx,user,r,decision==="approve"?"Expenses Verified":decision==="return"?"Returned for Correction":"Reconciliation Rejected",next,note);
+   if(decision==="approve")await notify(tx,"creator",r,"Expense reconciliation verified",r.reconciliation_no+" — awaiting Finance verification.");
    await notify(tx,decision==="approve"?"finance":"creator",r,decision==="approve"?"Expense report awaiting Finance verification":decision==="return"?"Expense reconciliation requires correction":"Expense reconciliation rejected",r.reconciliation_no+" — "+(note||next));
    return {id:Number(r.id),status:next};
   }
@@ -200,9 +230,12 @@ export async function runExpenseReconciliationAction(user:CurrentUser,action:str
    const released=type==="Employee Advance"?amount(payload.releasedAmount,"confirmed employee advance"):0;
    if(type==="Employee Advance"&&(released<=0||reference.length<5))throw new Error("Finance must confirm the advance amount and enter the disbursement reference.");
    if(type==="Employee Advance"&&released<Number(r.actual_total))throw new Error("Confirmed advance is less than reported expenses. Resolve the shortfall before confirming.");
-   if(type==="Employee Advance"&&released>Number(r.original_approved_amount)+0.001)throw new Error("Employee advances higher than the approved request require separate exception approval.");
-   const due=amount(released-Number(r.actual_total));
-   const next=type==="Budget Only"?"Savings Recorded":due>0?"Refund Pending":"Completed";
+   const over=budgetVariance(Number(r.original_approved_amount),Number(r.actual_total))<0;
+   if(over&&!r.exception_approved_at)throw new Error("An over-budget report requires independent exception approval before Finance verification.");
+   const cap=over?Number(r.actual_total):Number(r.original_approved_amount);
+   if(type==="Employee Advance"&&released>cap+0.001)throw new Error("Confirmed advance exceeds the authorized amount.");
+   const due=type==="Budget Only"?0:amount(Math.max(0,released-Number(r.actual_total)));
+   const next=type==="Budget Only"?(budgetVariance(Number(r.original_approved_amount),Number(r.actual_total))>0?"Savings Recorded":"Completed"):due>0?"Refund Pending":"Completed";
    await tx`UPDATE expense_reconciliations SET funding_type=${type},funding_reference=${reference||null},funding_note=${note||null},released_amount=${released},funding_verified_at=NOW(),finance_verified_by=${user.id},status=${next},completed_at=${CLOSED.includes(next)?new Date().toISOString():null},updated_at=NOW() WHERE id=${r.id}`;
    await event(tx,user,r,"Funding Verified",next,`${type}: ${released.toFixed(2)} confirmed; ${due.toFixed(2)} refund due. ${note}`);
    await notify(tx,"creator",r,next==="Refund Pending"?"Unused funds to return":"Expense reconciliation finalized",r.reconciliation_no+" — "+next+(due>0?` — NGN ${due.toFixed(2)} outstanding`:""));
