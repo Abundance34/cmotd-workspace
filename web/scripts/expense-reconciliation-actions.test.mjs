@@ -25,7 +25,7 @@ function fixture(paymentRows=[]){
   if(q.startsWith("SELECT id FROM expense_reconciliation_evidence"))return proofs.filter(f=>f.refund_id===args[0]&&f.reconciliation_id===args[1]);
   if(q.startsWith("UPDATE expense_reconciliations SET status=?,reviewer_id=")){row.status=args[0];row.reviewer_id=args[1];return [];}
   if(q.startsWith("UPDATE expense_reconciliations SET funding_type=")){row.funding_type=args[0];row.released_amount=args[3];row.funding_verified_at=new Date();row.status=args[5];if(q.includes("funding_payment_id"))row.funding_payment_id=args[7];return [];}
-  if(q.startsWith("UPDATE expense_reconciliations SET status='Refund Submitted'")){row.status="Refund Submitted";return [];}
+  if(q.startsWith("UPDATE expense_reconciliations SET status=?,updated_at=NOW()")){row.status=args[0];return [];}
   if(q.startsWith("UPDATE expense_reconciliations SET status=?,completed_at=")){row.status=args[0];return [];}
   if(q.startsWith("INSERT INTO expense_reconciliation_refunds")){const f={id:refunds.length+1,reconciliation_id:args[0],amount:args[1],transfer_reference:args[2],transfer_date:args[3],submitted_by:args[5],status:"Submitted"};refunds.push(f);return [{id:f.id}];}
   if(q.startsWith("INSERT INTO expense_reconciliation_evidence")){proofs.push({id:proofs.length+1,reconciliation_id:args[0],refund_id:args[1]});return [];}
@@ -75,4 +75,32 @@ test("review automatically links an attested original payment without Finance re
  const f=fixture([{id:19,request_id:8,amount:"251000",currency:"NGN",status:"Paid",verification_status:"Verified",paid_by:3,paid_by_role:"Finance",payment_date:"2026-12-09",payment_reference:"BANK12345",payment_method:"Finance Mark Paid",payee_type:"Individual",payee_verified:"Finance Verified",payee_request_id:8,vendor_id:null,payee_vendor_id:null,funding_classification:"Employee Advance",funding_employee_id:7,funding_attested_at:"2026-12-09T12:00:00Z"}]);
  const result=await f.run(pm,"review",review);
  assert.equal(result.status,"Refund Pending");assert.equal(result.remaining,157250);assert.equal(f.row.released_amount,251000);assert.equal(f.row.funding_payment_id,19);assert.equal(f.audit.at(-1).action,"Funding linked from payment ledger");
+});
+
+test("employee can submit refund evidence before funding confirmation and Finance closes in one action",async()=>{
+ const f=fixture();await f.run(pm,"review",review);
+ const payment={reconciliationId:11,amount:157250,reference:"RETURN12345",date:today,file};
+ await assert.rejects(f.run({...employee,id:8},"refund",payment),/originator|Access denied/);
+ const sent=await f.run(employee,"refund",payment);
+ assert.equal(sent.status,"Funding Verification Pending");assert.equal(f.row.funding_type,"Unconfirmed");assert.equal(f.refunds[0].status,"Submitted");assert.ok(f.notifications.some(a=>a.includes("Refund requires bank confirmation")));
+ const credit={reconciliationId:11,refundId:sent.refundId,decision:"verify",note:"Matched bank statement",bankAmount:157250,bankReference:"CREDIT12345",bankDate:today};
+ await assert.rejects(f.run(finance,"verify-refund",credit),/original employee advance/);
+ await assert.rejects(f.run(finance,"verify-refund",{...credit,fundingType:"Employee Advance",releasedAmount:200000,fundingReference:"ADV12345",fundingNote:"Matched disbursement evidence"}),/exceeds the confirmed/);
+ assert.equal(f.refunds[0].status,"Submitted");assert.equal(f.row.funding_type,"Unconfirmed");
+ const result=await f.run(finance,"verify-refund",{...credit,fundingType:"Employee Advance",releasedAmount:251000,fundingReference:"ADV12345",fundingNote:"Matched original disbursement evidence"});
+ assert.equal(result.status,"Completed");assert.equal(result.remaining,0);assert.equal(f.refunds[0].status,"Verified");
+});
+test("rejecting provisional proof does not close or establish an employee debt",async()=>{
+ const f=fixture();await f.run(pm,"review",review);
+ const r=await f.run(employee,"refund",{reconciliationId:11,amount:1000,reference:"RETURN12346",date:today,file});
+ const result=await f.run(finance,"verify-refund",{reconciliationId:11,refundId:r.refundId,decision:"reject",note:"Bank credit not located"});
+ assert.equal(result.status,"Funding Verification Pending");assert.equal(result.remaining,null);assert.equal(f.row.funding_type,"Unconfirmed");
+});
+test("pending provisional proof survives subsequent funding link",async()=>{
+ const ledger=[];const f=fixture(ledger);await f.run(pm,"review",review);
+ await f.run(employee,"refund",{reconciliationId:11,amount:157250,reference:"RETURN12347",date:today,file});
+ ledger.push({id:19,request_id:8,amount:"251000",currency:"NGN",status:"Paid",verification_status:"Verified",paid_by:3,paid_by_role:"Finance",payment_date:today,payment_reference:"BANK12345",payment_method:"Finance Mark Paid",payee_type:"Individual",payee_verified:"Finance Verified",payee_request_id:8,vendor_id:null,payee_vendor_id:null,funding_classification:"Employee Advance",funding_employee_id:7,funding_attested_at:new Date()});
+ assert.equal((await f.run(finance,"link-funding",{reconciliationId:11})).status,"Refund Submitted");
+ assert.equal(f.refunds[0].status,"Submitted");
+ assert.equal((await f.run(finance,"verify-refund",{reconciliationId:11,refundId:1,decision:"verify",note:"Matched bank statement",bankAmount:157250,bankReference:"CREDIT12347",bankDate:today})).status,"Completed");
 });
