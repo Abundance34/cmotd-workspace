@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { PayeeDetailsReveal } from "@/components/payee-details-reveal";
 import { requestConfirmation } from "@/components/in-app-confirmation";
@@ -50,6 +50,8 @@ export function FinanceApprovedForPayment({ rows }: { rows: FinanceReadyRow[] })
   const [confirmedReference,setConfirmedReference]=useState("");
   function selectPayment(id:number){setSelectedId(id);setMessage(null);setFunding("");setConfirmedAmount("");setConfirmedReference("");}
   const selected = useMemo(() => rows.find((row) => row.id === selectedId) || rows[0] || null, [rows, selectedId]);
+
+  useEffect(()=>{setFunding("");setConfirmedAmount("");setConfirmedReference("");},[selected?.id]);
 
   async function payRequest(row: FinanceReadyRow) {
     if(row.id!==selected?.id){selectPayment(row.id);return;}

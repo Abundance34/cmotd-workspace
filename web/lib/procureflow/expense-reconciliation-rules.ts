@@ -63,6 +63,8 @@ export function resolveRecordedFunding(payments:FundingPayment[],requestId:numbe
  const direct=explicit&&p.funding_classification==="Direct Payment"&&!p.funding_employee_id;
  const legacyVendor=!p.funding_classification&&p.payment_method==="Bank Transfer"&&p.payee_type==="Vendor"&&Number(p.vendor_id)>0&&Number(p.vendor_id)===Number(p.payee_vendor_id)&&!reference.startsWith("PF-PAID-");
  if(!employee&&!direct&&!legacyVendor)return null;
+ // Vendor disbursements must match reported expenditure: a supplier overpayment is not employee savings.
+ if(!employee&&Math.round(paid*100)!==Math.round(spent*100))return null;
  const released=employee?paid:0;
  return {paymentId:Number(p.id),paidBy:Number(p.paid_by),reference,type:employee?"Employee Advance":"Budget Only",released,due:employee?refundBalances(paid,spent,0,0).expected:0,status:employee?(paid>spent?"Refund Pending":"Completed"):(budget>spent?"Savings Recorded":"Completed")};
 }
