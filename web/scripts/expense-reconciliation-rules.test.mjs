@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {budgetVariance,validateExpenseLines} from "../lib/procureflow/expense-reconciliation-rules.ts";
+import {budgetVariance,validateExpenseLines,canWithdrawExpense,sameSubmission} from "../lib/procureflow/expense-reconciliation-rules.ts";
 const line={actual_entered:true,actual_quantity:5,actual_unit_price:10000,actual_total:50000,budget_quantity:5,budget_unit_price:10000,item_name:"Lunch"};
 test("positive under, negative over, exact and decimal-safe",()=>{assert.equal(budgetVariance(621000,580000),41000);assert.equal(budgetVariance(621000,650000),-29000);assert.equal(budgetVariance(621000,621000),0);assert.equal(budgetVariance(0.3,0.1),0.2);});
 test("exact budget permits no explanation",()=>validateExpenseLines([line],50000,50000,""));
@@ -9,3 +9,10 @@ test("zero is explicit and requires both explanations",()=>{const zero={...line,
 test("under and over budget require explanations",()=>{for(const price of [9000,11000]){const changed={...line,actual_unit_price:price,actual_total:price*5};assert.throws(()=>validateExpenseLines([changed],50000,price*5,"Price changed"),/quantity or price difference/);assert.throws(()=>validateExpenseLines([{...changed,note:"Supplier price changed"}],50000,price*5,""),/explanation/);validateExpenseLines([{...changed,note:"Supplier price changed"}],50000,price*5,"Supplier price changed");}});
 test("offsetting item changes still require line reasons",()=>{assert.throws(()=>validateExpenseLines([{...line,actual_unit_price:9000,actual_total:45000},{...line,actual_unit_price:11000,actual_total:55000}],100000,100000,""),/quantity or price difference/);});
 test("saved totals must match",()=>assert.throws(()=>validateExpenseLines([line],50000,49999,""),/does not match/));
+
+const pending={creator_id:7,status:"Submitted",reviewer_role:"Procurement Manager",submitted_at:"2026-12-09T09:00:00.000Z",reviewer_id:null,reviewed_at:null,exception_approved_at:null,exception_approved_by:null,funding_verified_at:null,finance_verified_by:null,funding_type:"Unconfirmed"};
+test("originator can withdraw a pending report but another employee cannot",()=>{assert.equal(canWithdrawExpense(pending,7,"Facility Manager"),true);assert.equal(canWithdrawExpense(pending,8,"Facility Manager"),false);assert.equal(canWithdrawExpense(pending,7,"Admin"),false);});
+test("Procurement-originated reports awaiting Approver can be withdrawn",()=>assert.equal(canWithdrawExpense({...pending,reviewer_role:"Approver"},7,"Procurement Manager"),true));
+test("withdrawal is blocked after any current review or exception forwarding",()=>{for(const change of [{reviewer_role:"Approver"},{reviewed_at:"2026-12-09T09:01:00Z"},{reviewer_id:2},{exception_approved_at:"2026-12-09T09:01:00Z"},{funding_verified_at:"2026-12-09T09:01:00Z"},{finance_verified_by:3},{funding_type:"Employee Advance"},{status:"Funding Verification Pending"},{status:"Completed"},{status:"Draft"},{status:"Returned for Correction"},{status:"Rejected"}])assert.equal(canWithdrawExpense({...pending,...change},7,"Facility Manager"),false);});
+test("prior correction history does not block a new pending submission",()=>assert.equal(canWithdrawExpense({...pending,reviewer_id:2,reviewed_at:"2026-12-08T09:00:00Z"},7,"Facility Manager"),true));
+test("stale submission timestamps cannot authorize withdrawal or review",()=>{assert.equal(sameSubmission(new Date(pending.submitted_at),pending.submitted_at),true);assert.equal(sameSubmission(pending.submitted_at,"2026-12-09T10:00:00Z"),false);assert.equal(sameSubmission(null,null),false);assert.equal(sameSubmission("invalid","invalid"),false);});

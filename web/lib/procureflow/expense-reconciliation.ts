@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { db } from "@/lib/db";
 import type { CurrentUser } from "@/lib/auth";
 import { appendAuditEvent } from "./audit";
-import { validateExpenseLines, budgetVariance } from "./expense-reconciliation-rules";
+import { validateExpenseLines, budgetVariance, canWithdrawExpense, sameSubmission } from "./expense-reconciliation-rules";
 
 const EMPLOYEE_ROLES = ["Facility Manager","ICT","Logistics Officer","Procurement Manager"];
 const OBSERVER_ROLES = ["Finance","Approver","Admin","Auditor"];
@@ -138,6 +138,18 @@ export async function runExpenseReconciliationAction(user:CurrentUser,action:str
   }
   const r=await getRow(tx,recordId);
   if(!accessible(user,r))throw new Error("Access denied to this reconciliation.");
+  if(action==="withdraw"){
+   if(!canWithdrawExpense(r,user.id,user.role))throw new Error("Only your own submitted report awaiting its first independent review can be withdrawn. Refresh to check its current status.");
+   if(!sameSubmission(r.submitted_at,payload.submittedAt))throw new Error("This submission has changed. Refresh the report before withdrawing.");
+   const note=reason(payload.reason);
+   // The report is already locked FOR UPDATE. Keep the original submission timestamp so this historical draft cannot be deleted.
+   await tx`UPDATE expense_reconciliations SET status='Draft',updated_at=NOW() WHERE id=${r.id}`;
+   await event(tx,user,r,"Submission Withdrawn","Draft",note);
+   // Retire only the obsolete review reminder, not unrelated notices or historical events.
+   await tx`UPDATE notifications SET is_read=TRUE,popup_shown=TRUE WHERE entity_type='Expense Reconciliation' AND entity_id=${r.id} AND title='Expense reconciliation to review' AND is_read=FALSE`;
+   if(r.reviewer_role==="Approver"||r.effective_procurement_manager_id)await notify(tx,r.reviewer_role==="Approver"?"approver":"procurement",r,"Expense reconciliation withdrawn",r.reconciliation_no+" was withdrawn by its originator for correction. It is no longer awaiting review.");
+   return {id:Number(r.id),status:"Draft"};
+  }
   if(action==="delete-draft"){
    if(Number(r.creator_id)!==user.id||r.status!=="Draft"||r.submitted_at)throw new Error("Only your never-submitted draft may be deleted.");
    await tx`UPDATE expense_reconciliations SET status='Deleted Draft',updated_at=NOW() WHERE id=${r.id}`;
@@ -185,13 +197,15 @@ export async function runExpenseReconciliationAction(user:CurrentUser,action:str
    const receipts=await tx<any[]>`SELECT COUNT(*)::int count FROM expense_reconciliation_evidence WHERE reconciliation_id=${r.id} AND kind='Expense Receipt'`;
    if(actual>0&&Number(receipts[0].count)===0)throw new Error("Upload at least one actual purchase receipt before submitting.");
    const next="Submitted";
-   await tx`UPDATE expense_reconciliations SET status=${next},reviewer_role=${initialReviewer},exception_approved_by=NULL,exception_approved_at=NULL,actual_total=${actual},submitted_at=NOW(),updated_at=NOW() WHERE id=${r.id}`;
+   await tx`UPDATE expense_reconciliations SET status=${next},reviewer_role=${initialReviewer},reviewer_id=NULL,reviewed_at=NULL,exception_approved_by=NULL,exception_approved_at=NULL,actual_total=${actual},submitted_at=NOW(),updated_at=NOW() WHERE id=${r.id}`;
    await event(tx,user,r,"Submitted for Independent Review",next,"Expense report submitted.");
    await notify(tx,initialReviewer==="Approver"?"approver":"procurement",r,"Expense reconciliation to review",r.reconciliation_no+" is awaiting review.");
    return {id:Number(r.id),status:next};
   }
   if(action==="review"){
    if(!["Submitted"].includes(r.status))throw new Error("This report is no longer awaiting review.");
+   if(!sameSubmission(r.submitted_at,payload.submittedAt))throw new Error("This submission has changed. Refresh and inspect the current report before reviewing.");
+   if(payload.reviewerRole!==r.reviewer_role)throw new Error("The review stage has changed. Refresh before reviewing.");
    if(r.reviewer_role!==user.role||Number(r.creator_id)===user.id)throw new Error("This reconciliation requires an independent "+r.reviewer_role+" reviewer.");
    if(user.role==="Procurement Manager"&&Number(r.effective_procurement_manager_id)!==user.id)throw new Error("This reconciliation is assigned to a different Procurement Manager.");
    const decision=clean(payload.decision,20);
