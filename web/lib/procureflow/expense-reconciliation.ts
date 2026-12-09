@@ -80,13 +80,19 @@ async function recordedFunding(tx:any,r:any){
 async function applyRecordedFunding(tx:any,user:CurrentUser,r:any){
  const result=await recordedFunding(tx,r);
  if(!result)return null;
+ const funds=await paid(tx,r);
+ if(result.type!=="Employee Advance"&&(funds.pending>0||funds.verified>0))return null;
+ if(result.type==="Employee Advance"){
+  if(funds.verified>result.due)return null;
+  result.status=refundState(result.due-funds.verified,funds.pending,funds.verified);
+ }
  const note="Automatically linked verified payment ledger #"+result.paymentId+"; original recording officer "+result.paidBy+".";
  await tx`UPDATE expense_reconciliations SET funding_type=${result.type},funding_reference=${result.reference},funding_note=${note},released_amount=${result.released},funding_verified_at=NOW(),finance_verified_by=${result.paidBy},status=${result.status},completed_at=${CLOSED.includes(result.status)?new Date().toISOString():null},funding_payment_id=${result.paymentId},updated_at=NOW() WHERE id=${r.id}`;
  await event(tx,user,r,"Funding linked from payment ledger",result.status,note+" Advance NGN "+result.released.toFixed(2)+"; refund due NGN "+result.due.toFixed(2)+".");
  await tx`UPDATE notifications SET is_read=TRUE,popup_shown=TRUE WHERE entity_type='Expense Reconciliation' AND entity_id=${r.id} AND title='Expense report awaiting Finance verification' AND is_read=FALSE`;
  await notify(tx,"creator",r,result.due>0?"Unused funds to return":"Expense reconciliation finalized",r.reconciliation_no+" — "+result.status+(result.due>0?" — NGN "+result.due.toFixed(2)+" outstanding":""));
  await notifyOversight(tx,r,"Expense funding linked",r.reconciliation_no+" — "+result.status+(result.due>0?" — NGN "+result.due.toFixed(2)+" refund due":""));
- return {id:Number(r.id),status:result.status,remaining:result.due,fundingSource:"Payment Ledger"};
+ return {id:Number(r.id),status:result.status,remaining:result.due-funds.verified,fundingSource:"Payment Ledger",released:result.released,type:result.type};
 }
 // Called after the original payment transaction commits. Do not lock payment rows while holding reconciliation locks.
 export async function linkFundingAfterPayment(user:CurrentUser,requestId:number){
@@ -105,6 +111,32 @@ async function paid(tx:any,r:any){
  return {verified:amount(rows[0]?.verified||0),pending:amount(rows[0]?.pending||0)};
 }
 
+async function confirmManualFunding(tx:any,user:CurrentUser,r:any,payload:any){
+ if(user.role!=="Finance"||r.status!=="Funding Verification Pending"||r.funding_type!=="Unconfirmed"||Number(r.creator_id)===user.id)throw new Error("Independent Finance funding verification is required.");
+   const type=clean(payload.fundingType,30);
+   if(!["Budget Only","Employee Advance"].includes(type))throw new Error("Select Budget Only or Employee Advance.");
+   const reference=clean(payload.reference,160);
+   const note=reason(payload.note);
+   const released=type==="Employee Advance"?amount(payload.releasedAmount,"confirmed employee advance"):0;
+   if(reference.length<5)throw new Error("Enter the original disbursement or verified funding exception reference.");
+   if(type==="Employee Advance"&&(released<=0||reference.length<5))throw new Error("Finance must confirm the advance amount and enter the disbursement reference.");
+   if(type==="Employee Advance"&&released<Number(r.actual_total))throw new Error("Confirmed advance is less than reported expenses. Resolve the shortfall before confirming.");
+   const over=budgetVariance(Number(r.original_approved_amount),Number(r.actual_total))<0;
+   if(over&&type==="Budget Only"&&(reference.length<5||note.length<8))throw new Error("For an authorized over-budget report without an employee advance, Finance must enter a verified settlement reference and explanation.");
+   if(over&&!r.exception_approved_at)throw new Error("An over-budget report requires independent exception approval before Finance verification.");
+   const cap=over?Number(r.actual_total):Number(r.original_approved_amount);
+   if(type==="Employee Advance"&&released>cap+0.001)throw new Error("Confirmed advance exceeds the authorized amount.");
+   const due=type==="Budget Only"?0:amount(Math.max(0,released-Number(r.actual_total)));
+   const funds=await paid(tx,r);
+   if(type==="Budget Only"&&(funds.pending>0||funds.verified>0))throw new Error("Resolve submitted refund evidence before closing a report with no employee advance.");
+   if(funds.verified>due)throw new Error("Previously verified refunds exceed the confirmed advance balance; investigate the discrepancy.");
+   const next=type==="Budget Only"?(budgetVariance(Number(r.original_approved_amount),Number(r.actual_total))>0?"Savings Recorded":"Completed"):refundState(due-funds.verified,funds.pending,funds.verified);
+   await tx`UPDATE expense_reconciliations SET funding_type=${type},funding_reference=${reference||null},funding_note=${note||null},released_amount=${released},funding_verified_at=NOW(),finance_verified_by=${user.id},status=${next},completed_at=${CLOSED.includes(next)?new Date().toISOString():null},updated_at=NOW() WHERE id=${r.id}`;
+   await event(tx,user,r,"Funding Verified",next,`${type}: ${released.toFixed(2)} confirmed; ${due.toFixed(2)} refund due. ${note}`);
+   await notify(tx,"creator",r,next==="Refund Pending"?"Unused funds to return":"Expense reconciliation finalized",r.reconciliation_no+" — "+next+(due>0?` — NGN ${due.toFixed(2)} outstanding`:""));
+   await notifyOversight(tx,r,"Expense funding confirmed",r.reconciliation_no+" — "+next+(due>0?` — NGN ${due.toFixed(2)} refund due`:""));
+   return {id:Number(r.id),status:next,released,type};
+}
 export async function getExpenseReconciliationData(user:CurrentUser){
  if(![...EMPLOYEE_ROLES,...OBSERVER_ROLES].includes(user.role))throw new Error("Access denied.");
  const sql=db();
@@ -287,31 +319,14 @@ export async function runExpenseReconciliationAction(user:CurrentUser,action:str
   if(action==="funding"){
    if(user.role!=="Finance"||r.status!=="Funding Verification Pending")throw new Error("Finance must verify funding after Procurement approval.");
    const linked=await applyRecordedFunding(tx,user,r);if(linked)return linked;
-   const type=clean(payload.fundingType,30);
-   if(!["Budget Only","Employee Advance"].includes(type))throw new Error("Select Budget Only or Employee Advance.");
-   const reference=clean(payload.reference,160);
-   const note=reason(payload.note);
-   const released=type==="Employee Advance"?amount(payload.releasedAmount,"confirmed employee advance"):0;
-   if(reference.length<5)throw new Error("Enter the original disbursement or verified funding exception reference.");
-   if(type==="Employee Advance"&&(released<=0||reference.length<5))throw new Error("Finance must confirm the advance amount and enter the disbursement reference.");
-   if(type==="Employee Advance"&&released<Number(r.actual_total))throw new Error("Confirmed advance is less than reported expenses. Resolve the shortfall before confirming.");
-   const over=budgetVariance(Number(r.original_approved_amount),Number(r.actual_total))<0;
-   if(over&&type==="Budget Only"&&(reference.length<5||note.length<8))throw new Error("For an authorized over-budget report without an employee advance, Finance must enter a verified settlement reference and explanation.");
-   if(over&&!r.exception_approved_at)throw new Error("An over-budget report requires independent exception approval before Finance verification.");
-   const cap=over?Number(r.actual_total):Number(r.original_approved_amount);
-   if(type==="Employee Advance"&&released>cap+0.001)throw new Error("Confirmed advance exceeds the authorized amount.");
-   const due=type==="Budget Only"?0:amount(Math.max(0,released-Number(r.actual_total)));
-   const next=type==="Budget Only"?(budgetVariance(Number(r.original_approved_amount),Number(r.actual_total))>0?"Savings Recorded":"Completed"):due>0?"Refund Pending":"Completed";
-   await tx`UPDATE expense_reconciliations SET funding_type=${type},funding_reference=${reference||null},funding_note=${note||null},released_amount=${released},funding_verified_at=NOW(),finance_verified_by=${user.id},status=${next},completed_at=${CLOSED.includes(next)?new Date().toISOString():null},updated_at=NOW() WHERE id=${r.id}`;
-   await event(tx,user,r,"Funding Verified",next,`${type}: ${released.toFixed(2)} confirmed; ${due.toFixed(2)} refund due. ${note}`);
-   await notify(tx,"creator",r,next==="Refund Pending"?"Unused funds to return":"Expense reconciliation finalized",r.reconciliation_no+" — "+next+(due>0?` — NGN ${due.toFixed(2)} outstanding`:""));
-   await notifyOversight(tx,r,"Expense funding confirmed",r.reconciliation_no+" — "+next+(due>0?` — NGN ${due.toFixed(2)} refund due`:""));
-   return {id:Number(r.id),status:next};
+   return confirmManualFunding(tx,user,r,payload);
   }
   if(action==="refund"){
-   if(Number(r.creator_id)!==user.id||!["Refund Pending","Partially Refunded","Refund Submitted"].includes(r.status)||r.funding_type!=="Employee Advance")throw new Error("A Finance-confirmed employee advance with an outstanding balance is required.");
+   const provisional=r.status==="Funding Verification Pending"&&r.funding_type==="Unconfirmed";
+   const confirmed=["Refund Pending","Partially Refunded","Refund Submitted"].includes(r.status)&&r.funding_type==="Employee Advance"&&Boolean(r.funding_verified_at);
+   if(Number(r.creator_id)!==user.id||(!provisional&&!confirmed))throw new Error("Refund evidence may only be submitted by the originator after independent expense verification.");
    const funds=await paid(tx,r);
-   const due=refundBalances(Number(r.released_amount),Number(r.actual_total),funds.verified,funds.pending).available;
+   const due=refundBalances(provisional?Number(r.original_approved_amount):Number(r.released_amount),Number(r.actual_total),funds.verified,funds.pending).available;
    const value=amount(payload.amount,"refund amount");
    if(value<=0||value>due+0.001)throw new Error("Refund amount must be greater than zero and must not exceed the unreported balance.");
    const reference=normalizeRefundReference(payload.reference);
@@ -323,21 +338,25 @@ export async function runExpenseReconciliationAction(user:CurrentUser,action:str
    const f=uploadFile(payload.file);
    const rows=await tx<any[]>`INSERT INTO expense_reconciliation_refunds(reconciliation_id,amount,transfer_reference,transfer_date,note,submitted_by) VALUES (${r.id},${value},${reference},${date},${clean(payload.note,600)||null},${user.id}) RETURNING id`;
    await tx`INSERT INTO expense_reconciliation_evidence(reconciliation_id,refund_id,kind,file_name,mime_type,byte_length,file_checksum,content,uploaded_by) VALUES (${r.id},${rows[0].id},'Refund Proof',${f.fileName},${f.mimeType},${f.bytes},${f.checksum},decode(${f.base64},'base64'),${user.id})`;
-   await tx`UPDATE expense_reconciliations SET status='Refund Submitted',updated_at=NOW() WHERE id=${r.id}`;
-   await event(tx,user,r,"Refund Evidence Submitted","Refund Submitted",`NGN ${value.toFixed(2)}; ref ${reference}`);
+   const next=provisional?"Funding Verification Pending":"Refund Submitted";
+   await tx`UPDATE expense_reconciliations SET status=${next},updated_at=NOW() WHERE id=${r.id}`;
+   await event(tx,user,r,"Refund Evidence Submitted",next,`NGN ${value.toFixed(2)}; ref ${reference}`+(provisional?"; original funding unresolved; evidence only":""));
    await notify(tx,"finance",r,"Refund requires bank confirmation",r.reconciliation_no+` — NGN ${value.toFixed(2)}; ref ${reference}. Verify incoming funds in the company bank account.`);
    await notifyOversight(tx,r,"Employee refund submitted",r.reconciliation_no+` — NGN ${value.toFixed(2)} awaiting Finance bank confirmation.`);
-   return {id:Number(r.id),refundId:Number(rows[0].id)};
+   return {id:Number(r.id),refundId:Number(rows[0].id),status:next};
   }
   if(action==="verify-refund"){
-   if(user.role!=="Finance"||!["Refund Submitted","Partially Refunded","Refund Pending"].includes(r.status))throw new Error("Only Finance can verify a pending refund.");
+   if(user.role!=="Finance"||!["Refund Submitted","Partially Refunded","Refund Pending","Funding Verification Pending"].includes(r.status))throw new Error("Only Finance can verify a pending refund.");
    const refundId=id(payload.refundId);
    const rows=await tx<any[]>`SELECT * FROM expense_reconciliation_refunds WHERE id=${refundId} AND reconciliation_id=${r.id} FOR UPDATE`;
    const refund=rows[0];if(!refund||refund.status!=="Submitted")throw new Error("This refund is no longer awaiting verification.");
    const decision=clean(payload.decision,20);
    if(!["verify","reject"].includes(decision))throw new Error("Select Verify or Reject.");
    const note=reason(payload.note);
-   if(r.funding_type!=="Employee Advance"||!r.funding_verified_at||Number(r.creator_id)===user.id||Number(refund.submitted_by)===user.id)throw new Error("Independent Finance verification of an employee advance is required.");
+   if(Number(r.creator_id)===user.id||Number(refund.submitted_by)===user.id)throw new Error("Independent Finance verification is required.");
+   const provisional=r.status==="Funding Verification Pending"&&r.funding_type==="Unconfirmed";
+   if(!provisional&&(r.funding_type!=="Employee Advance"||!r.funding_verified_at))throw new Error("Independent Finance verification of an employee advance is required.");
+   let confirmedReleased=Number(r.released_amount);
    let bankRef:string|null=null,bankDate:string|null=null;
    if(decision==="verify"){
     const credit=validateBankCredit(amount(payload.bankAmount,"bank credit amount"),Number(refund.amount),payload.bankReference,payload.bankDate,lagosToday());
@@ -346,15 +365,29 @@ export async function runExpenseReconciliationAction(user:CurrentUser,action:str
     await assertUnusedRefundReference(tx,bankRef,refundId);
     const proof=await tx<any[]>`SELECT id FROM expense_reconciliation_evidence WHERE refund_id=${refundId} AND reconciliation_id=${r.id} AND kind='Refund Proof' LIMIT 1`;
     if(!proof.length)throw new Error("Refund proof is missing. Return the submission for correction.");
+    if(provisional){
+     const source=await recordedFunding(tx,r);
+     if(source&&source.type!=="Employee Advance")throw new Error("The ledger indicates direct payment, not an employee advance. Resolve the discrepancy before allocating this refund.");
+     if(source){confirmedReleased=source.released;}
+     else{if(payload.fundingType!=="Employee Advance")throw new Error("Confirm the original employee advance alongside this bank receipt.");confirmedReleased=amount(payload.releasedAmount,"confirmed employee advance");}
+     const funds=await paid(tx,r);
+     if(Number(refund.amount)>refundBalances(confirmedReleased,Number(r.actual_total),funds.verified,0).outstanding)throw new Error("This receipt exceeds the confirmed refund balance. Resolve the funding discrepancy before verification.");
+     const linked=source?await applyRecordedFunding(tx,user,r):await confirmManualFunding(tx,user,r,{fundingType:payload.fundingType,releasedAmount:payload.releasedAmount,reference:payload.fundingReference,note:payload.fundingNote});
+     if(!linked||linked.type!=="Employee Advance")throw new Error("Employee advance could not be established.");
+     confirmedReleased=linked.released;
+    }
+    const funds=await paid(tx,r);
+    if(Number(refund.amount)>refundBalances(confirmedReleased,Number(r.actual_total),funds.verified,0).outstanding)throw new Error("This receipt exceeds the confirmed outstanding balance. Resolve the discrepancy before verification.");
    }
    await tx`UPDATE expense_reconciliation_refunds SET status=${decision==="verify"?"Verified":"Rejected"},reviewed_by=${user.id},review_note=${note},reviewed_at=NOW(),bank_credit_reference=${bankRef},bank_credit_date=${bankDate} WHERE id=${refundId}`;
    const sums=await paid(tx,r);
-   const remaining=refundBalances(Number(r.released_amount),Number(r.actual_total),sums.verified,sums.pending).outstanding;
-   const next=refundState(remaining,sums.pending,sums.verified);
+   const unresolved=provisional&&decision==="reject";
+   const remaining=unresolved?null:refundBalances(confirmedReleased,Number(r.actual_total),sums.verified,sums.pending).outstanding;
+   const next=remaining===null?"Funding Verification Pending":refundState(remaining,sums.pending,sums.verified);
    await tx`UPDATE expense_reconciliations SET status=${next},completed_at=${next==="Completed"?new Date().toISOString():null},updated_at=NOW() WHERE id=${r.id}`;
-   const resultNote=`NGN ${Number(refund.amount).toFixed(2)}; employee ref ${refund.transfer_reference}; ${decision==="verify"?`bank credit ref ${bankRef}, date ${bankDate}; `:""}outstanding NGN ${remaining.toFixed(2)}. ${note}`;
+   const resultNote=`NGN ${Number(refund.amount).toFixed(2)}; employee ref ${refund.transfer_reference}; ${decision==="verify"?`bank credit ref ${bankRef}, date ${bankDate}; `:""}${remaining===null?"Funding remains unresolved":"outstanding NGN "+remaining.toFixed(2)}. ${note}`;
    await event(tx,user,r,decision==="verify"?"Refund Verified by Finance":"Refund Evidence Rejected",next,resultNote);
-   const statusMessage=r.reconciliation_no+` — ${decision==="verify"?"Bank receipt confirmed":"Refund evidence rejected"}; outstanding NGN ${remaining.toFixed(2)}. ${next}.`;
+   const statusMessage=r.reconciliation_no+` — ${decision==="verify"?"Bank receipt confirmed":"Refund evidence rejected"}; ${remaining===null?"funding remains unresolved":"outstanding NGN "+remaining.toFixed(2)}. ${next}.`;
    await notify(tx,"creator",r,decision==="verify"?"Refund confirmed by Finance":"Refund evidence rejected",statusMessage);
    await notifyOversight(tx,r,decision==="verify"?"Employee refund verified by Finance":"Employee refund evidence rejected",statusMessage);
    return {id:Number(r.id),status:next,remaining};
