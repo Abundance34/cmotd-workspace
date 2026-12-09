@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {budgetVariance,validateExpenseLines,canWithdrawExpense,sameSubmission} from "../lib/procureflow/expense-reconciliation-rules.ts";
+import {budgetVariance,validateExpenseLines,canWithdrawExpense,sameSubmission,refundBalances,refundState,normalizeRefundReference,validateBankCredit} from "../lib/procureflow/expense-reconciliation-rules.ts";
 const line={actual_entered:true,actual_quantity:5,actual_unit_price:10000,actual_total:50000,budget_quantity:5,budget_unit_price:10000,item_name:"Lunch"};
 test("positive under, negative over, exact and decimal-safe",()=>{assert.equal(budgetVariance(621000,580000),41000);assert.equal(budgetVariance(621000,650000),-29000);assert.equal(budgetVariance(621000,621000),0);assert.equal(budgetVariance(0.3,0.1),0.2);});
 test("exact budget permits no explanation",()=>validateExpenseLines([line],50000,50000,""));
@@ -16,3 +16,9 @@ test("Procurement-originated reports awaiting Approver can be withdrawn",()=>ass
 test("withdrawal is blocked after any current review or exception forwarding",()=>{for(const change of [{reviewer_role:"Approver"},{reviewed_at:"2026-12-09T09:01:00Z"},{reviewer_id:2},{exception_approved_at:"2026-12-09T09:01:00Z"},{funding_verified_at:"2026-12-09T09:01:00Z"},{finance_verified_by:3},{funding_type:"Employee Advance"},{status:"Funding Verification Pending"},{status:"Completed"},{status:"Draft"},{status:"Returned for Correction"},{status:"Rejected"}])assert.equal(canWithdrawExpense({...pending,...change},7,"Facility Manager"),false);});
 test("prior correction history does not block a new pending submission",()=>assert.equal(canWithdrawExpense({...pending,reviewer_id:2,reviewed_at:"2026-12-08T09:00:00Z"},7,"Facility Manager"),true));
 test("stale submission timestamps cannot authorize withdrawal or review",()=>{assert.equal(sameSubmission(new Date(pending.submitted_at),pending.submitted_at),true);assert.equal(sameSubmission(pending.submitted_at,"2026-12-09T10:00:00Z"),false);assert.equal(sameSubmission(null,null),false);assert.equal(sameSubmission("invalid","invalid"),false);});
+
+test("refund is based on funding, not budget",()=>{assert.deepEqual(refundBalances(240000,90000,100000,50000),{expected:150000,verified:100000,pending:50000,outstanding:50000,available:0});assert.equal(refundBalances(100000,93750,0,0).expected,6250);assert.equal(refundBalances(0,93750,0,0).expected,0);});
+test("actual report would owe 157250 only if fully funded",()=>assert.equal(refundBalances(251000,93750,0,0).expected,157250));
+test("pending proof never closes reconciliation",()=>{assert.equal(refundState(50000,50000,100000),"Refund Submitted");assert.equal(refundState(50000,0,100000),"Partially Refunded");assert.equal(refundState(0,0,150000),"Completed");assert.equal(refundState(150000,0,0),"Refund Pending");});
+test("refund references are normalized",()=>{assert.equal(normalizeRefundReference("  ab 12345  "),"AB12345");assert.throws(()=>normalizeRefundReference("123"),/reference/);});
+test("Finance must match amount and bank date",()=>{assert.deepEqual(validateBankCredit(50000,50000," BANK 1234 ","2026-12-09","2026-12-09"),{ref:"BANK1234",day:"2026-12-09"});assert.throws(()=>validateBankCredit(49000,50000,"BANK1234","2026-12-09","2026-12-09"),/exactly/);assert.throws(()=>validateBankCredit(50000,50000,"BANK1234","2026-12-10","2026-12-09"),/date/);assert.throws(()=>validateBankCredit(50000,50000,"BANK1234","2026-02-30","2026-12-09"),/date/);});
