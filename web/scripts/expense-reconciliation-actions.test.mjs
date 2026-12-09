@@ -8,13 +8,14 @@ import * as rules from "../lib/procureflow/expense-reconciliation-rules.ts";
 const require=createRequire(import.meta.url);
 const source=fs.readFileSync(new URL("../lib/procureflow/expense-reconciliation.ts",import.meta.url),"utf8");
 const js=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
-function fixture(){
+function fixture(paymentRows=[]){
  const row={id:11,creator_id:7,request_id:8,reconciliation_no:"TEST-ER",request_no:"TEST-PR",status:"Submitted",reviewer_role:"Procurement Manager",effective_procurement_manager_id:2,original_approved_amount:251000,actual_total:93750,explanation:"Supplier offered a documented discount",submitted_at:new Date("2026-12-09T10:59:50.779Z"),funding_type:"Unconfirmed",released_amount:0};
  const lines=[{actual_entered:true,actual_quantity:1,actual_unit_price:93750,budget_quantity:1,budget_unit_price:251000,actual_total:93750,note:"Supplier offered a discount",item_name:"Test item"}];
  const audit=[],notifications=[],refunds=[],proofs=[];
  const tx=async(parts,...args)=>{
   const q=parts.join("?").replace(/\s+/g," ").trim();
   if(q.startsWith("SELECT er.*")&&q.includes("FOR UPDATE OF er"))return [{...row}];
+  if(q.startsWith("SELECT p.id,p.request_id,p.amount"))return paymentRows;
   if(q.startsWith("SELECT * FROM expense_reconciliation_items"))return lines;
   if(q.startsWith("SELECT COUNT(*)::int n FROM expense_reconciliation_evidence"))return [{n:1}];
   if(q.startsWith("SELECT COALESCE(SUM(amount)"))return [{verified:refunds.filter(f=>f.status==="Verified").reduce((a,f)=>a+f.amount,0),pending:refunds.filter(f=>f.status==="Submitted").reduce((a,f)=>a+f.amount,0)}];
@@ -23,7 +24,7 @@ function fixture(){
   if(q.startsWith("SELECT * FROM expense_reconciliation_refunds"))return refunds.filter(f=>f.id===args[0]&&f.reconciliation_id===args[1]).map(f=>({...f}));
   if(q.startsWith("SELECT id FROM expense_reconciliation_evidence"))return proofs.filter(f=>f.refund_id===args[0]&&f.reconciliation_id===args[1]);
   if(q.startsWith("UPDATE expense_reconciliations SET status=?,reviewer_id=")){row.status=args[0];row.reviewer_id=args[1];return [];}
-  if(q.startsWith("UPDATE expense_reconciliations SET funding_type=")){row.funding_type=args[0];row.released_amount=args[3];row.funding_verified_at=new Date();row.status=args[5];return [];}
+  if(q.startsWith("UPDATE expense_reconciliations SET funding_type=")){row.funding_type=args[0];row.released_amount=args[3];row.funding_verified_at=new Date();row.status=args[5];if(q.includes("funding_payment_id"))row.funding_payment_id=args[7];return [];}
   if(q.startsWith("UPDATE expense_reconciliations SET status='Refund Submitted'")){row.status="Refund Submitted";return [];}
   if(q.startsWith("UPDATE expense_reconciliations SET status=?,completed_at=")){row.status=args[0];return [];}
   if(q.startsWith("INSERT INTO expense_reconciliation_refunds")){const f={id:refunds.length+1,reconciliation_id:args[0],amount:args[1],transfer_reference:args[2],transfer_date:args[3],submitted_by:args[5],status:"Submitted"};refunds.push(f);return [{id:f.id}];}
@@ -68,4 +69,10 @@ test("real server refund handlers require matching credit and prevent premature 
  assert.equal((await credit(2,57250,"CREDIT002")).status,"Completed");
  assert.equal(f.refunds.reduce((s,r)=>s+r.amount,0),157250);
  assert.equal(f.audit.at(-1).action,"Refund Verified by Finance");
+});
+
+test("review automatically links an attested original payment without Finance re-entry",async()=>{
+ const f=fixture([{id:19,request_id:8,amount:"251000",currency:"NGN",status:"Paid",verification_status:"Verified",paid_by:3,paid_by_role:"Finance",payment_date:"2026-12-09",payment_reference:"BANK12345",payment_method:"Finance Mark Paid",payee_type:"Individual",payee_verified:"Finance Verified",payee_request_id:8,vendor_id:null,payee_vendor_id:null,funding_classification:"Employee Advance",funding_employee_id:7,funding_attested_at:"2026-12-09T12:00:00Z"}]);
+ const result=await f.run(pm,"review",review);
+ assert.equal(result.status,"Refund Pending");assert.equal(result.remaining,157250);assert.equal(f.row.released_amount,251000);assert.equal(f.row.funding_payment_id,19);assert.equal(f.audit.at(-1).action,"Funding linked from payment ledger");
 });

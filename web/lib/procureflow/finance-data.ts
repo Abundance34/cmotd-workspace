@@ -8,6 +8,8 @@ export type FinanceReadyRow = {
   category: string | null;
   businessJustification: string | null;
   amount: number;
+  paymentAmount: number;
+  requesterName: string | null;
   status: string | null;
   paymentStatus: string | null;
   nextRole: string | null;
@@ -108,6 +110,8 @@ type RawReady = {
   category: string | null;
   justification: string | null;
   estimated_amount: string | number | null;
+  payment_amount: string | number | null;
+  requester_name: string | null;
   status: string | null;
   payment_status: string | null;
   next_role: string | null;
@@ -167,7 +171,7 @@ export async function getFinanceDashboardData(): Promise<FinanceDashboardData> {
     `,
     sql<RawReady[]>`
       SELECT
-        pr.id,pr.request_no,pr.department_project,pr.category,pr.justification,pr.estimated_amount,
+        pr.id,pr.request_no,pr.department_project,pr.category,pr.justification,pr.estimated_amount,COALESCE(vq.quotation_total,vq.quoted_amount,pr.estimated_amount) AS payment_amount,ru.full_name AS requester_name,
         pr.status,pr.payment_status,pr.next_role,
         COALESCE(latest_approval.approved_by_role,pr.approved_by_role) AS approved_by,
         COALESCE(pr.approved_at,latest_approval.created_at) AS approval_date,
@@ -179,6 +183,8 @@ export async function getFinanceDashboardData(): Promise<FinanceDashboardData> {
         ppd.account_number_encrypted
       FROM purchase_requests pr
       LEFT JOIN vendors v ON v.id=pr.selected_vendor_id
+      LEFT JOIN users ru ON ru.id=pr.requested_by
+      LEFT JOIN vendor_quotes vq ON vq.id=pr.selected_vendor_quote_id
       LEFT JOIN LATERAL (
         SELECT ah.approved_by_role,ah.created_at
         FROM approval_history ah
@@ -272,6 +278,8 @@ export async function getFinanceDashboardData(): Promise<FinanceDashboardData> {
         category: row.category,
         businessJustification: row.justification,
         amount: Number(row.estimated_amount || 0),
+        paymentAmount: Number(row.payment_amount || 0),
+        requesterName: row.requester_name,
         status: row.status,
         paymentStatus: row.payment_status,
         nextRole: row.next_role,
