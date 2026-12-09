@@ -36,7 +36,7 @@ jobs:
       - name: Install dependencies
         run: npm install --ignore-scripts
       - name: Reconciliation financial validation tests
-        run: node --experimental-strip-types --test scripts/expense-reconciliation-rules.test.mjs
+        run: node --experimental-strip-types --test scripts/expense-reconciliation-rules.test.mjs scripts/expense-reconciliation-actions.test.mjs
       - name: Build production UI
         run: npm run build
       - name: Typecheck materialized UI
