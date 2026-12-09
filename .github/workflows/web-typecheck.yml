@@ -11,6 +11,7 @@ on:
     paths:
       - "web/**"
       - "migrations/postgresql/012_expense_reconciliation_controls.sql"
+      - "migrations/postgresql/013_expense_refund_bank_confirmation.sql"
       - ".github/workflows/web-typecheck.yml"
   workflow_dispatch:
 

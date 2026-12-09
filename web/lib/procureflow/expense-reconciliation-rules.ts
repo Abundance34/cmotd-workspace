@@ -30,3 +30,25 @@ export function canWithdrawExpense(record:WithdrawalRecord|null|undefined,userId
  else if(record.reviewer_id)return false;
  return true;
 }
+
+export function refundBalances(released:number,spent:number,verified:number,pending:number){
+ const cents=(n:number)=>Math.round(n*100);
+ const expected=Math.max(0,cents(released)-cents(spent));
+ const outstanding=Math.max(0,expected-cents(verified));
+ return {expected:expected/100,verified:cents(verified)/100,pending:cents(pending)/100,outstanding:outstanding/100,available:Math.max(0,outstanding-cents(pending))/100};
+}
+export function refundState(outstanding:number,pending:number,verified:number){
+ return outstanding===0&&pending===0?"Completed":pending>0?"Refund Submitted":verified>0?"Partially Refunded":"Refund Pending";
+}
+export function normalizeRefundReference(value:unknown){
+ const s=String(value??"").trim().replace(/\s+/g,"").toUpperCase();
+ if(s.length<5||s.length>160||!/[A-Z0-9]/.test(s))throw new Error("Enter a valid bank transaction reference (5–160 characters).");
+ return s;
+}
+export function validateBankCredit(amount:number,expected:number,reference:unknown,date:unknown,today:string){
+ if(!Number.isFinite(amount)||amount<=0||Math.round(amount*100)!==Math.round(expected*100)||Math.abs(amount*100-Math.round(amount*100))>0.00001)throw new Error("The verified bank credit must exactly match this refund amount.");
+ const ref=normalizeRefundReference(reference);
+ const day=String(date??"");
+ if(!/^\d{4}-\d{2}-\d{2}$/.test(day)||!Number.isFinite(Date.parse(day))||new Date(day).toISOString().slice(0,10)!==day||day>today)throw new Error("Enter a valid bank credit date that is not in the future.");
+ return {ref,day};
+}

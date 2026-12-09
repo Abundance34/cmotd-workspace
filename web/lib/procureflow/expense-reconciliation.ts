@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { db } from "@/lib/db";
 import type { CurrentUser } from "@/lib/auth";
 import { appendAuditEvent } from "./audit";
-import { validateExpenseLines, budgetVariance, canWithdrawExpense, sameSubmission } from "./expense-reconciliation-rules";
+import { validateExpenseLines, budgetVariance, canWithdrawExpense, sameSubmission, refundBalances, refundState, normalizeRefundReference, validateBankCredit } from "./expense-reconciliation-rules";
 
 const EMPLOYEE_ROLES = ["Facility Manager","ICT","Logistics Officer","Procurement Manager"];
 const OBSERVER_ROLES = ["Finance","Approver","Admin","Auditor"];
@@ -64,6 +64,15 @@ async function totals(tx:any,r:any){
  const rows=await tx<any[]>`SELECT COALESCE(SUM(actual_total),0) total FROM expense_reconciliation_items WHERE reconciliation_id=${r.id}`;
  return amount(rows[0]?.total||0);
 }
+async function notifyOversight(tx:any,r:any,title:string,message:string){
+ if(r.effective_procurement_manager_id&&Number(r.effective_procurement_manager_id)!==Number(r.creator_id))await notify(tx,"procurement",r,title,message);
+ else if(r.reviewer_role==="Approver")await notify(tx,"approver",r,title,message);
+}
+function lagosToday(){return new Intl.DateTimeFormat("en-CA",{timeZone:"Africa/Lagos",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date());}
+async function assertUnusedRefundReference(tx:any,reference:string,excludeId:number=0){
+ const matches=await tx<any[]>`SELECT id FROM expense_reconciliation_refunds WHERE id<>${excludeId} AND status IN ('Submitted','Verified') AND (upper(regexp_replace(transfer_reference,'[[:space:]]','','g'))=${reference} OR upper(regexp_replace(COALESCE(bank_credit_reference,''),'[[:space:]]','','g'))=${reference}) LIMIT 1`;
+ if(matches.length)throw new Error("This bank reference is already linked to another pending or verified refund.");
+}
 async function paid(tx:any,r:any){
  const rows=await tx<any[]>`SELECT COALESCE(SUM(amount) FILTER(WHERE status='Verified'),0) verified,COALESCE(SUM(amount) FILTER(WHERE status='Submitted'),0) pending FROM expense_reconciliation_refunds WHERE reconciliation_id=${r.id}`;
  return {verified:amount(rows[0]?.verified||0),pending:amount(rows[0]?.pending||0)};
@@ -84,7 +93,7 @@ export async function getExpenseReconciliationData(user:CurrentUser){
  ORDER BY er.updated_at DESC,er.id DESC LIMIT 300`;
  const ids=rows.map(r=>Number(r.id));
  const items=ids.length?await sql<any[]>`SELECT id,reconciliation_id,request_item_id,item_name,item_description,budget_quantity,budget_unit_price,budget_total,actual_quantity,actual_unit_price,actual_total,note,actual_entered FROM expense_reconciliation_items WHERE reconciliation_id IN ${sql(ids)} ORDER BY id`:[];
- const refunds=ids.length?await sql<any[]>`SELECT id,reconciliation_id,amount,transfer_reference,transfer_date,note,status,submitted_by,reviewed_by,review_note,submitted_at,reviewed_at FROM expense_reconciliation_refunds WHERE reconciliation_id IN ${sql(ids)} ORDER BY id DESC`:[];
+ const refunds=ids.length?await sql<any[]>`SELECT f.id,f.reconciliation_id,f.amount,f.transfer_reference,f.transfer_date,f.note,f.status,f.submitted_by,f.reviewed_by,f.review_note,f.submitted_at,f.reviewed_at,f.bank_credit_reference,f.bank_credit_date,u.full_name reviewer_name FROM expense_reconciliation_refunds f LEFT JOIN users u ON u.id=f.reviewed_by WHERE f.reconciliation_id IN ${sql(ids)} ORDER BY f.id DESC`:[];
  const evidence=ids.length?await sql<any[]>`SELECT id,reconciliation_id,refund_id,kind,file_name,mime_type,byte_length,uploaded_by,created_at FROM expense_reconciliation_evidence WHERE reconciliation_id IN ${sql(ids)} ORDER BY created_at DESC`:[];
  const events=ids.length?await sql<any[]>`SELECT ev.*,u.full_name actor_name,u.role actor_role FROM expense_reconciliation_events ev LEFT JOIN users u ON u.id=ev.actor_id WHERE ev.reconciliation_id IN ${sql(ids)} ORDER BY ev.created_at DESC,ev.id DESC`:[];
  const candidates=canCreate(user)?await sql<any[]>`
@@ -233,6 +242,7 @@ export async function runExpenseReconciliationAction(user:CurrentUser,action:str
    }
    await tx`UPDATE expense_reconciliations SET status=${next},reviewer_id=${user.id},reviewed_at=NOW(),procurement_note=${note||null},rejection_reason=${decision==="reject"?note:null},updated_at=NOW() WHERE id=${r.id}`;
    await event(tx,user,r,decision==="approve"?"Expenses Verified":decision==="return"?"Returned for Correction":"Reconciliation Rejected",next,note);
+   await tx`UPDATE notifications SET is_read=TRUE,popup_shown=TRUE WHERE entity_type='Expense Reconciliation' AND entity_id=${r.id} AND title IN ('Expense reconciliation to review','Over-budget expense exception awaiting approval') AND is_read=FALSE`;
    if(decision==="approve")await notify(tx,"creator",r,"Expense reconciliation verified",r.reconciliation_no+" — awaiting Finance verification.");
    await notify(tx,decision==="approve"?"finance":"creator",r,decision==="approve"?"Expense report awaiting Finance verification":decision==="return"?"Expense reconciliation requires correction":"Expense reconciliation rejected",r.reconciliation_no+" — "+(note||next));
    return {id:Number(r.id),status:next};
@@ -256,24 +266,28 @@ export async function runExpenseReconciliationAction(user:CurrentUser,action:str
    await tx`UPDATE expense_reconciliations SET funding_type=${type},funding_reference=${reference||null},funding_note=${note||null},released_amount=${released},funding_verified_at=NOW(),finance_verified_by=${user.id},status=${next},completed_at=${CLOSED.includes(next)?new Date().toISOString():null},updated_at=NOW() WHERE id=${r.id}`;
    await event(tx,user,r,"Funding Verified",next,`${type}: ${released.toFixed(2)} confirmed; ${due.toFixed(2)} refund due. ${note}`);
    await notify(tx,"creator",r,next==="Refund Pending"?"Unused funds to return":"Expense reconciliation finalized",r.reconciliation_no+" — "+next+(due>0?` — NGN ${due.toFixed(2)} outstanding`:""));
+   await notifyOversight(tx,r,"Expense funding confirmed",r.reconciliation_no+" — "+next+(due>0?` — NGN ${due.toFixed(2)} refund due`:""));
    return {id:Number(r.id),status:next};
   }
   if(action==="refund"){
-   if(Number(r.creator_id)!==user.id||!["Refund Pending","Partially Refunded"].includes(r.status)||r.funding_type!=="Employee Advance")throw new Error("A Finance-confirmed employee advance with an outstanding balance is required.");
+   if(Number(r.creator_id)!==user.id||!["Refund Pending","Partially Refunded","Refund Submitted"].includes(r.status)||r.funding_type!=="Employee Advance")throw new Error("A Finance-confirmed employee advance with an outstanding balance is required.");
    const funds=await paid(tx,r);
-   const due=amount(Number(r.released_amount)-Number(r.actual_total)-funds.verified-funds.pending);
+   const due=refundBalances(Number(r.released_amount),Number(r.actual_total),funds.verified,funds.pending).available;
    const value=amount(payload.amount,"refund amount");
    if(value<=0||value>due+0.001)throw new Error("Refund amount must be greater than zero and must not exceed the unreported balance.");
-   const reference=clean(payload.reference,160);
-   if(reference.length<5)throw new Error("Enter the bank transfer reference.");
+   const reference=normalizeRefundReference(payload.reference);
    const date=clean(payload.date,12);
-   if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||Number.isNaN(Date.parse(date)))throw new Error("Choose a valid refund date.");
+   if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||!Number.isFinite(Date.parse(date))||new Date(date).toISOString().slice(0,10)!==date||date>lagosToday())throw new Error("Choose a valid refund date that is not in the future.");
+   // Serialize references across reports, in addition to the database unique indexes.
+   await tx`SELECT pg_advisory_xact_lock(hashtext('procureflow:refund-references'))`;
+   await assertUnusedRefundReference(tx,reference);
    const f=uploadFile(payload.file);
    const rows=await tx<any[]>`INSERT INTO expense_reconciliation_refunds(reconciliation_id,amount,transfer_reference,transfer_date,note,submitted_by) VALUES (${r.id},${value},${reference},${date},${clean(payload.note,600)||null},${user.id}) RETURNING id`;
    await tx`INSERT INTO expense_reconciliation_evidence(reconciliation_id,refund_id,kind,file_name,mime_type,byte_length,file_checksum,content,uploaded_by) VALUES (${r.id},${rows[0].id},'Refund Proof',${f.fileName},${f.mimeType},${f.bytes},${f.checksum},decode(${f.base64},'base64'),${user.id})`;
    await tx`UPDATE expense_reconciliations SET status='Refund Submitted',updated_at=NOW() WHERE id=${r.id}`;
    await event(tx,user,r,"Refund Evidence Submitted","Refund Submitted",`NGN ${value.toFixed(2)}; ref ${reference}`);
-   await notify(tx,"finance",r,"Refund requires bank confirmation",r.reconciliation_no+" — verify incoming funds in the company's bank account.");
+   await notify(tx,"finance",r,"Refund requires bank confirmation",r.reconciliation_no+` — NGN ${value.toFixed(2)}; ref ${reference}. Verify incoming funds in the company bank account.`);
+   await notifyOversight(tx,r,"Employee refund submitted",r.reconciliation_no+` — NGN ${value.toFixed(2)} awaiting Finance bank confirmation.`);
    return {id:Number(r.id),refundId:Number(rows[0].id)};
   }
   if(action==="verify-refund"){
@@ -283,14 +297,27 @@ export async function runExpenseReconciliationAction(user:CurrentUser,action:str
    const refund=rows[0];if(!refund||refund.status!=="Submitted")throw new Error("This refund is no longer awaiting verification.");
    const decision=clean(payload.decision,20);
    if(!["verify","reject"].includes(decision))throw new Error("Select Verify or Reject.");
-   const note=decision==="reject"?reason(payload.note):clean(payload.note,800);
-   await tx`UPDATE expense_reconciliation_refunds SET status=${decision==="verify"?"Verified":"Rejected"},reviewed_by=${user.id},review_note=${note||null},reviewed_at=NOW() WHERE id=${refundId}`;
+   const note=reason(payload.note);
+   if(r.funding_type!=="Employee Advance"||!r.funding_verified_at||Number(r.creator_id)===user.id||Number(refund.submitted_by)===user.id)throw new Error("Independent Finance verification of an employee advance is required.");
+   let bankRef:string|null=null,bankDate:string|null=null;
+   if(decision==="verify"){
+    const credit=validateBankCredit(amount(payload.bankAmount,"bank credit amount"),Number(refund.amount),payload.bankReference,payload.bankDate,lagosToday());
+    bankRef=credit.ref;bankDate=credit.day;
+    await tx`SELECT pg_advisory_xact_lock(hashtext('procureflow:refund-references'))`;
+    await assertUnusedRefundReference(tx,bankRef,refundId);
+    const proof=await tx<any[]>`SELECT id FROM expense_reconciliation_evidence WHERE refund_id=${refundId} AND reconciliation_id=${r.id} AND kind='Refund Proof' LIMIT 1`;
+    if(!proof.length)throw new Error("Refund proof is missing. Return the submission for correction.");
+   }
+   await tx`UPDATE expense_reconciliation_refunds SET status=${decision==="verify"?"Verified":"Rejected"},reviewed_by=${user.id},review_note=${note},reviewed_at=NOW(),bank_credit_reference=${bankRef},bank_credit_date=${bankDate} WHERE id=${refundId}`;
    const sums=await paid(tx,r);
-   const remaining=amount(Math.max(0,Number(r.released_amount)-Number(r.actual_total)-sums.verified));
-   const next=remaining<=0&&sums.pending<=0?"Completed":sums.pending>0?"Refund Submitted":sums.verified>0?"Partially Refunded":"Refund Pending";
+   const remaining=refundBalances(Number(r.released_amount),Number(r.actual_total),sums.verified,sums.pending).outstanding;
+   const next=refundState(remaining,sums.pending,sums.verified);
    await tx`UPDATE expense_reconciliations SET status=${next},completed_at=${next==="Completed"?new Date().toISOString():null},updated_at=NOW() WHERE id=${r.id}`;
-   await event(tx,user,r,decision==="verify"?"Refund Verified by Finance":"Refund Evidence Rejected",next,`Transfer ${refund.transfer_reference}: ${decision}. ${note}`);
-   await notify(tx,"creator",r,decision==="verify"?"Refund confirmed by Finance":"Refund evidence rejected",r.reconciliation_no+" — "+(note||next));
+   const resultNote=`NGN ${Number(refund.amount).toFixed(2)}; employee ref ${refund.transfer_reference}; ${decision==="verify"?`bank credit ref ${bankRef}, date ${bankDate}; `:""}outstanding NGN ${remaining.toFixed(2)}. ${note}`;
+   await event(tx,user,r,decision==="verify"?"Refund Verified by Finance":"Refund Evidence Rejected",next,resultNote);
+   const statusMessage=r.reconciliation_no+` — ${decision==="verify"?"Bank receipt confirmed":"Refund evidence rejected"}; outstanding NGN ${remaining.toFixed(2)}. ${next}.`;
+   await notify(tx,"creator",r,decision==="verify"?"Refund confirmed by Finance":"Refund evidence rejected",statusMessage);
+   await notifyOversight(tx,r,decision==="verify"?"Employee refund verified by Finance":"Employee refund evidence rejected",statusMessage);
    return {id:Number(r.id),status:next,remaining};
   }
   throw new Error("Unsupported expense reconciliation action.");
