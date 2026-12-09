@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { db } from "@/lib/db";
 import type { CurrentUser } from "@/lib/auth";
 import { appendAuditEvent } from "./audit";
-import { validateExpenseLines, budgetVariance, canWithdrawExpense, sameSubmission, refundBalances, refundState, normalizeRefundReference, validateBankCredit } from "./expense-reconciliation-rules";
+import { validateExpenseLines, budgetVariance, canWithdrawExpense, sameSubmission, refundBalances, refundState, normalizeRefundReference, validateBankCredit, resolveRecordedFunding } from "./expense-reconciliation-rules";
 
 const EMPLOYEE_ROLES = ["Facility Manager","ICT","Logistics Officer","Procurement Manager"];
 const OBSERVER_ROLES = ["Finance","Approver","Admin","Auditor"];
@@ -72,6 +72,33 @@ function lagosToday(){return new Intl.DateTimeFormat("en-CA",{timeZone:"Africa/L
 async function assertUnusedRefundReference(tx:any,reference:string,excludeId:number=0){
  const matches=await tx<any[]>`SELECT id FROM expense_reconciliation_refunds WHERE id<>${excludeId} AND status IN ('Submitted','Verified') AND (upper(regexp_replace(transfer_reference,'[[:space:]]','','g'))=${reference} OR upper(regexp_replace(COALESCE(bank_credit_reference,''),'[[:space:]]','','g'))=${reference}) LIMIT 1`;
  if(matches.length)throw new Error("This bank reference is already linked to another pending or verified refund.");
+}
+async function recordedFunding(tx:any,r:any){
+ const payments=await tx<any[]>`SELECT p.id,p.request_id,p.amount,p.currency,p.status,p.verification_status,p.paid_by,u.role paid_by_role,p.payment_date,p.payment_reference,p.payment_method,p.vendor_id,p.funding_classification,p.funding_employee_id,p.funding_attested_at,d.payee_type,d.verification_status payee_verified,d.purchase_request_id payee_request_id,d.vendor_id payee_vendor_id FROM payments p LEFT JOIN users u ON u.id=p.paid_by LEFT JOIN payment_payee_details d ON d.id=p.payee_detail_id WHERE p.request_id=${r.request_id} AND COALESCE(p.status,'') NOT IN ('Cancelled','Rejected','Void','Voided') ORDER BY p.id`;
+ return resolveRecordedFunding(payments,Number(r.request_id),Number(r.creator_id),Number(r.original_approved_amount),Number(r.actual_total));
+}
+async function applyRecordedFunding(tx:any,user:CurrentUser,r:any){
+ const result=await recordedFunding(tx,r);
+ if(!result)return null;
+ const note="Automatically linked verified payment ledger #"+result.paymentId+"; original recording officer "+result.paidBy+".";
+ await tx`UPDATE expense_reconciliations SET funding_type=${result.type},funding_reference=${result.reference},funding_note=${note},released_amount=${result.released},funding_verified_at=NOW(),finance_verified_by=${result.paidBy},status=${result.status},completed_at=${CLOSED.includes(result.status)?new Date().toISOString():null},funding_payment_id=${result.paymentId},updated_at=NOW() WHERE id=${r.id}`;
+ await event(tx,user,r,"Funding linked from payment ledger",result.status,note+" Advance NGN "+result.released.toFixed(2)+"; refund due NGN "+result.due.toFixed(2)+".");
+ await tx`UPDATE notifications SET is_read=TRUE,popup_shown=TRUE WHERE entity_type='Expense Reconciliation' AND entity_id=${r.id} AND title='Expense report awaiting Finance verification' AND is_read=FALSE`;
+ await notify(tx,"creator",r,result.due>0?"Unused funds to return":"Expense reconciliation finalized",r.reconciliation_no+" — "+result.status+(result.due>0?" — NGN "+result.due.toFixed(2)+" outstanding":""));
+ await notifyOversight(tx,r,"Expense funding linked",r.reconciliation_no+" — "+result.status+(result.due>0?" — NGN "+result.due.toFixed(2)+" refund due":""));
+ return {id:Number(r.id),status:result.status,remaining:result.due,fundingSource:"Payment Ledger"};
+}
+// Called after the original payment transaction commits. Do not lock payment rows while holding reconciliation locks.
+export async function linkFundingAfterPayment(user:CurrentUser,requestId:number){
+ if(!["Finance","Admin"].includes(user.role))throw new Error("Only Finance or Admin may record payment funding.");
+ const sql=db();
+ return sql.begin(async tx=>{
+  const rows=await tx<any[]>`SELECT id FROM expense_reconciliations WHERE request_id=${requestId} AND status='Funding Verification Pending' LIMIT 1`;
+  if(!rows[0])return null;
+  const r=await getRow(tx,Number(rows[0].id));
+  if(r.status!=="Funding Verification Pending")return null;
+  return applyRecordedFunding(tx,user,r);
+ });
 }
 async function paid(tx:any,r:any){
  const rows=await tx<any[]>`SELECT COALESCE(SUM(amount) FILTER(WHERE status='Verified'),0) verified,COALESCE(SUM(amount) FILTER(WHERE status='Submitted'),0) pending FROM expense_reconciliation_refunds WHERE reconciliation_id=${r.id}`;
@@ -243,17 +270,29 @@ export async function runExpenseReconciliationAction(user:CurrentUser,action:str
    await tx`UPDATE expense_reconciliations SET status=${next},reviewer_id=${user.id},reviewed_at=NOW(),procurement_note=${note||null},rejection_reason=${decision==="reject"?note:null},updated_at=NOW() WHERE id=${r.id}`;
    await event(tx,user,r,decision==="approve"?"Expenses Verified":decision==="return"?"Returned for Correction":"Reconciliation Rejected",next,note);
    await tx`UPDATE notifications SET is_read=TRUE,popup_shown=TRUE WHERE entity_type='Expense Reconciliation' AND entity_id=${r.id} AND title IN ('Expense reconciliation to review','Over-budget expense exception awaiting approval') AND is_read=FALSE`;
-   if(decision==="approve")await notify(tx,"creator",r,"Expense reconciliation verified",r.reconciliation_no+" — awaiting Finance verification.");
+   if(decision==="approve"){
+    const linked=await applyRecordedFunding(tx,user,{...r,status:next});
+    if(linked)return linked;
+    await notify(tx,"creator",r,"Expense reconciliation verified",r.reconciliation_no+" — payment record missing or insufficient; Finance funding exception required.");
+   }
    await notify(tx,decision==="approve"?"finance":"creator",r,decision==="approve"?"Expense report awaiting Finance verification":decision==="return"?"Expense reconciliation requires correction":"Expense reconciliation rejected",r.reconciliation_no+" — "+(note||next));
    return {id:Number(r.id),status:next};
   }
+  if(action==="link-funding"){
+   if(r.status!=="Funding Verification Pending"||!(user.role==="Finance"||user.role==="Admin"||user.role==="Procurement Manager"&&Number(r.effective_procurement_manager_id)===user.id||user.role==="Approver"&&r.reviewer_role==="Approver"))throw new Error("Only the assigned reviewer or Finance may link a pending funding record.");
+   const result=await applyRecordedFunding(tx,user,r);
+   if(!result)throw new Error("No unambiguous verified payment is available. Finance must resolve the funding exception.");
+   return result;
+  }
   if(action==="funding"){
    if(user.role!=="Finance"||r.status!=="Funding Verification Pending")throw new Error("Finance must verify funding after Procurement approval.");
+   const linked=await applyRecordedFunding(tx,user,r);if(linked)return linked;
    const type=clean(payload.fundingType,30);
    if(!["Budget Only","Employee Advance"].includes(type))throw new Error("Select Budget Only or Employee Advance.");
    const reference=clean(payload.reference,160);
-   const note=clean(payload.note,600);
+   const note=reason(payload.note);
    const released=type==="Employee Advance"?amount(payload.releasedAmount,"confirmed employee advance"):0;
+   if(reference.length<5)throw new Error("Enter the original disbursement or verified funding exception reference.");
    if(type==="Employee Advance"&&(released<=0||reference.length<5))throw new Error("Finance must confirm the advance amount and enter the disbursement reference.");
    if(type==="Employee Advance"&&released<Number(r.actual_total))throw new Error("Confirmed advance is less than reported expenses. Resolve the shortfall before confirming.");
    const over=budgetVariance(Number(r.original_approved_amount),Number(r.actual_total))<0;

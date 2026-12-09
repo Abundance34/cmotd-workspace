@@ -6,6 +6,7 @@ import {
   type FinanceTransferType,
 } from "@/lib/procureflow/finance-actions";
 import { verifyActiveAuditSigningKey } from "@/lib/procureflow/security-check";
+import { linkFundingAfterPayment } from "@/lib/procureflow/expense-reconciliation";
 import { verifyPayeeEncryptionKeyV2 } from "@/lib/procureflow/payee-crypto";
 
 export async function POST(request: Request) {
@@ -31,6 +32,9 @@ export async function POST(request: Request) {
       paymentDate?: string;
       financeNote?: string;
       quickPay?: boolean;
+      fundingClassification?: string;
+      confirmedAmount?: number;
+      confirmedReference?: string;
     } | null;
     const requestId = Number(body?.requestId);
     if (!Number.isInteger(requestId) || requestId <= 0) {
@@ -53,8 +57,15 @@ export async function POST(request: Request) {
         ? "Marked Paid directly from Finance Approved for Payment. Receipt/proof is pending under Receipts."
         : String(body?.financeNote || ""),
       quickPay,
+      fundingClassification:body?.fundingClassification,
+      confirmedAmount:body?.confirmedAmount,
+      confirmedReference:body?.confirmedReference,
     });
-    return NextResponse.json({ ok: true, result });
+    // The payment is already committed; a follow-up linking failure must not make Finance think it was unpaid.
+    let reconciliationLink=null;
+    let reconciliationLinkWarning=false;
+    try{reconciliationLink=await linkFundingAfterPayment(user,requestId);}catch(e){reconciliationLinkWarning=true;console.warn("expense funding post-payment link failed",{code:(e as any)?.code||"unknown"});}
+    return NextResponse.json({ ok: true, result, reconciliationLink, reconciliationLinkWarning });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unable to record payment.";
     const status = /Only Finance|Finance access|Authentication/i.test(message) ? 403 : 400;

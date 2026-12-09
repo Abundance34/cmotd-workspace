@@ -237,6 +237,9 @@ export async function recordFinancePayment(
     paymentDate?: string;
     financeNote?: string;
     quickPay?: boolean;
+    fundingClassification?: string;
+    confirmedAmount?: number;
+    confirmedReference?: string;
   },
 ) {
   assertFinance(user);
@@ -247,7 +250,7 @@ export async function recordFinancePayment(
     throw new Error("Transfer type must be Internet Bank Transfer or Physical Bank Transfer.");
   }
   const paymentReference = quickPay
-    ? `PF-PAID-${requestId}-${Date.now()}`
+    ? String(input.confirmedReference||"").trim() || `PF-PAID-${requestId}-${Date.now()}`
     : String(input.paymentReference || "").trim();
   if (!paymentReference) throw new Error("A payment reference is required for reconciliation.");
   const paymentDate = quickPay
@@ -329,6 +332,14 @@ export async function recordFinancePayment(
       }
     }
     const currency = payee.currency || quoteCurrency || "NGN";
+    const classification=String(input.fundingClassification||"");
+    if(classification&&!["Employee Advance","Direct Payment"].includes(classification))throw new Error("Choose a valid payment funding classification.");
+    if(classification){
+      if(!Number.isFinite(input.confirmedAmount)||Math.round(Number(input.confirmedAmount)*100)!==Math.round(amount*100)||amount<=0)throw new Error("The actual amount transferred must match the authorized payment amount. Resolve any difference before marking Paid.");
+      if(paymentReference.length<5||paymentReference.length>160||paymentReference.startsWith("PF-PAID-"))throw new Error("Enter the actual bank transfer reference, not a generated payment number.");
+    }
+    if(classification==="Employee Advance"&&(payee.payee_type!=="Individual"||payee.vendor_id||request.selected_vendor_id||!request.requested_by))throw new Error("An employee advance must be paid directly to the original requesting employee, not a linked vendor.");
+    const fundingEmployeeId=classification==="Employee Advance"?Number(request.requested_by):null;
 
     const approval = await tx<{ id: number }[]>`
       SELECT id FROM approval_history
@@ -384,6 +395,7 @@ export async function recordFinancePayment(
       paymentId = Number(inserted[0].id);
     }
 
+    if(classification)await tx`UPDATE payments SET funding_classification=${classification},funding_employee_id=${fundingEmployeeId},funding_attested_at=NOW() WHERE id=${paymentId}`;
     await tx`
       UPDATE purchase_requests SET status='Paid',payment_status='Paid',paid_at=COALESCE(paid_at,${now}),
         next_role='procurement_manager',selected_payee_detail_id=${payee.id},updated_at=${now}
@@ -419,7 +431,7 @@ export async function recordFinancePayment(
       ) VALUES (
         'PAYMENT_RECORDED','Payment',${String(paymentId)},${user.id},${user.role},${workflowNote},
         ${tx.json({request_status:request.status,payment_status:request.payment_status})},
-        ${tx.json({request_status:'Paid',payment_status:'Paid',amount,payment_reference:paymentReference,transfer_type:transferType,quick_pay:quickPay})},
+        ${tx.json({request_status:'Paid',payment_status:'Paid',amount,payment_reference:paymentReference,transfer_type:transferType,quick_pay:quickPay,funding_classification:classification||null,funding_employee_id:fundingEmployeeId})},
         ${now},${now.slice(0,10)},${now.slice(11,19)},${amount},${input.financeNote?.trim() || null}
       )
     `;
@@ -432,7 +444,7 @@ export async function recordFinancePayment(
       actorUsername: user.username,
       actorRole: user.role,
       beforeValues: { request_status: request.status, payment_status: request.payment_status },
-      afterValues: { request_status: "Paid", payment_status: "Paid", amount, payment_reference: paymentReference, transfer_type: transferType, quick_pay: quickPay },
+      afterValues: { request_status: "Paid", payment_status: "Paid", amount, payment_reference: paymentReference, transfer_type: transferType, quick_pay: quickPay, funding_classification:classification||null,funding_employee_id:fundingEmployeeId },
       metadata: { parent_entity_type: "Purchase Request", parent_entity_id: requestId, payee_detail_id: Number(payee.id), selected_vendor_id: request.selected_vendor_id },
       reasonOrComment: input.financeNote?.trim() || null,
       severity: "High",

@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { PayeeDetailsReveal } from "@/components/payee-details-reveal";
 import { requestConfirmation } from "@/components/in-app-confirmation";
@@ -45,15 +45,24 @@ export function FinanceApprovedForPayment({ rows }: { rows: FinanceReadyRow[] })
   const [selectedId, setSelectedId] = useState<number | null>(rows[0]?.id ?? null);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [message, setMessage] = useState<Message>(null);
+  const [funding,setFunding]=useState("");
+  const [confirmedAmount,setConfirmedAmount]=useState("");
+  const [confirmedReference,setConfirmedReference]=useState("");
+  function selectPayment(id:number){setSelectedId(id);setMessage(null);setFunding("");setConfirmedAmount("");setConfirmedReference("");}
   const selected = useMemo(() => rows.find((row) => row.id === selectedId) || rows[0] || null, [rows, selectedId]);
 
+  useEffect(()=>{setFunding("");setConfirmedAmount("");setConfirmedReference("");},[selected?.id]);
+
   async function payRequest(row: FinanceReadyRow) {
+    if(row.id!==selected?.id){selectPayment(row.id);return;}
+    if(!funding||!confirmedAmount||!confirmedReference.trim()){setMessage({type:"error",text:"Choose the funding type, enter the actual transferred amount and bank reference before marking Paid."});return;}
+    if(Math.round(Number(confirmedAmount)*100)!==Math.round(row.paymentAmount*100)){setMessage({type:"error",text:"The actual transfer must match the authorized payment amount."});return;}
     const approved = await requestConfirmation({
       eyebrow: "FINANCE PAYMENT",
       title: "Mark this approved request as paid?",
-      description: "Finance will mark the request Paid immediately. The payment record is created automatically, and you will be taken to Receipts to enter or attach the receipt/proof of payment.",
+      description: "Confirm the actual transfer has already been made to the selected recipient. The funding classification is saved with this payment so reconciliation can reuse it without asking Finance again.",
       reference: row.requestNo,
-      detail: `${money(row.amount, row.currency)} · ${row.vendorName || row.payeeType || "Approved payee"}`,
+      detail: `${money(row.paymentAmount, row.currency)} · ${funding==="Employee Advance"?"Advance to "+(row.requesterName||"requesting employee"):"Direct payment"} · ${confirmedReference}`,
       confirmLabel: "Pay & Mark Paid",
       cancelLabel: "Cancel",
       tone: "success",
@@ -67,7 +76,7 @@ export function FinanceApprovedForPayment({ rows }: { rows: FinanceReadyRow[] })
       const response = await fetch("/api/finance/payments/record", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ requestId: row.id, quickPay: true }),
+        body: JSON.stringify({ requestId: row.id, quickPay: true, fundingClassification:funding, confirmedAmount:Number(confirmedAmount),confirmedReference }),
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload?.error || "Unable to mark request as paid.");
@@ -78,7 +87,7 @@ export function FinanceApprovedForPayment({ rows }: { rows: FinanceReadyRow[] })
         if (paymentId > 0) sessionStorage.setItem("procureflow:receipt-payment-id", String(paymentId));
       } catch {}
 
-      setMessage({ type: "success", text: `${row.requestNo} is now Paid. Opening Receipts for this payment…` });
+      setMessage({ type: "success", text: `${row.requestNo} is now Paid. ${payload.reconciliationLinkWarning?"Reconciliation funding could not be linked automatically; use Refresh from Payment Ledger in the reconciliation. ":""}Opening Receipts for this payment…` });
       router.refresh();
       window.setTimeout(() => {
         window.dispatchEvent(new CustomEvent("procureflow:navigate", { detail: { section: "Receipts" } }));
@@ -100,7 +109,7 @@ export function FinanceApprovedForPayment({ rows }: { rows: FinanceReadyRow[] })
             <button
               type="button"
               className={selected?.id === row.id ? "finance-ready-card active" : "finance-ready-card"}
-              onClick={() => { setSelectedId(row.id); setMessage(null); }}
+              onClick={() => selectPayment(row.id)}
             >
               <span className="finance-ready-icon"><Banknote size={16} /></span>
               <div><strong>{row.requestNo}</strong><span>{row.departmentProject || "—"} · {row.category || "—"}</span></div>
@@ -110,7 +119,7 @@ export function FinanceApprovedForPayment({ rows }: { rows: FinanceReadyRow[] })
               type="button"
               className="finance-pay-row-button"
               disabled={busyId === row.id}
-              onClick={() => void payRequest(row)}
+              onClick={() => {if(row.id!==selected?.id)selectPayment(row.id);else void payRequest(row);}}
             >
               <Banknote size={15} /> {busyId === row.id ? "Paying…" : "Pay"}
             </button>
@@ -168,10 +177,11 @@ export function FinanceApprovedForPayment({ rows }: { rows: FinanceReadyRow[] })
 
           <div className="finance-record-box finance-quick-pay-box">
             <div className="finance-panel-title"><Banknote size={17} /><div><strong>Pay approved request</strong><span>No separate verification step is required. Pay verifies the readable payee record, changes the request from Approved to Paid, creates the payment ledger record, and opens Receipts for evidence capture.</span></div></div>
+            <div className="finance-facts"><label>Payment recipient / funding type<select value={funding} onChange={e=>setFunding(e.target.value)}><option value="">Choose recipient type</option>{selected.payeeType==="Individual"&&!selected.selectedVendorId&&selected.requesterName?<option value="Employee Advance">Employee advance — {selected.requesterName}</option>:null}<option value="Direct Payment">Direct supplier / non-employee payment</option></select></label><label>Actual transferred amount ({selected.currency})<input type="number" min="0.01" step="0.01" value={confirmedAmount} onChange={e=>setConfirmedAmount(e.target.value)} placeholder={String(selected.paymentAmount)}/></label><label>Actual bank transfer reference<input value={confirmedReference} onChange={e=>setConfirmedReference(e.target.value)} placeholder="Bank transaction reference"/></label></div><p>Only select Employee advance if the verified bank recipient is the requesting employee. Authorized payment amount: {money(selected.paymentAmount,selected.currency)}.</p>
             <button
               type="button"
               className="finance-primary-button pay"
-              disabled={Boolean(busyId) || !selected.payeeId}
+              disabled={Boolean(busyId) || !selected.payeeId || !funding || !confirmedAmount || !confirmedReference.trim()}
               onClick={() => void payRequest(selected)}
             >
               <Banknote size={16} /> {busyId === selected.id ? "Paying…" : "Pay & Mark Paid"}

@@ -52,3 +52,19 @@ export function validateBankCredit(amount:number,expected:number,reference:unkno
  if(!/^\d{4}-\d{2}-\d{2}$/.test(day)||!Number.isFinite(Date.parse(day))||new Date(day).toISOString().slice(0,10)!==day||day>today)throw new Error("Enter a valid bank credit date that is not in the future.");
  return {ref,day};
 }
+
+type FundingPayment={id:unknown;amount:unknown;currency:unknown;status:unknown;verification_status:unknown;paid_by:unknown;paid_by_role:unknown;payment_date:unknown;payment_reference:unknown;payment_method:unknown;payee_type:unknown;payee_verified:unknown;payee_request_id:unknown;request_id:unknown;vendor_id:unknown;payee_vendor_id:unknown;funding_classification:unknown;funding_employee_id:unknown;funding_attested_at:unknown};
+export function resolveRecordedFunding(payments:FundingPayment[],requestId:number,employeeId:number,budget:number,spent:number){
+ if(payments.length!==1||budgetVariance(budget,spent)<0)return null;
+ const p=payments[0],paid=Number(p.amount),reference=String(p.payment_reference||"").trim();
+ if(p.status!=="Paid"||p.verification_status!=="Verified"||!["Finance","Admin"].includes(String(p.paid_by_role))||!Number(p.paid_by)||!p.payment_date||reference.length<5||p.currency!=="NGN"||!Number.isFinite(paid)||paid<=0||Number(p.request_id)!==requestId||Number(p.payee_request_id)!==requestId||p.payee_verified!=="Finance Verified"||paid>budget||paid<spent)return null;
+ const explicit=Boolean(p.funding_attested_at);
+ const employee=explicit&&p.funding_classification==="Employee Advance"&&Number(p.funding_employee_id)===employeeId&&p.payee_type==="Individual"&&!p.vendor_id&&!p.payee_vendor_id;
+ const direct=explicit&&p.funding_classification==="Direct Payment"&&!p.funding_employee_id;
+ const legacyVendor=!p.funding_classification&&p.payment_method==="Bank Transfer"&&p.payee_type==="Vendor"&&Number(p.vendor_id)>0&&Number(p.vendor_id)===Number(p.payee_vendor_id)&&!reference.startsWith("PF-PAID-");
+ if(!employee&&!direct&&!legacyVendor)return null;
+ // Vendor disbursements must match reported expenditure: a supplier overpayment is not employee savings.
+ if(!employee&&Math.round(paid*100)!==Math.round(spent*100))return null;
+ const released=employee?paid:0;
+ return {paymentId:Number(p.id),paidBy:Number(p.paid_by),reference,type:employee?"Employee Advance":"Budget Only",released,due:employee?refundBalances(paid,spent,0,0).expected:0,status:employee?(paid>spent?"Refund Pending":"Completed"):(budget>spent?"Savings Recorded":"Completed")};
+}
